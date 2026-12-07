@@ -7,9 +7,13 @@ import {
   rememberTextEpisode,
   runSleepReplay,
   toggleAchMode,
+  type ConnectedAgent,
+  type EpisodicRecord,
   type HardGuards,
   type NavView,
+  type ProceduralPolicy,
   type SynapseObservatoryState,
+  type VerificationStatus,
 } from './engine/synapseEngine';
 import {
   getBackendJson,
@@ -49,30 +53,115 @@ export default function App() {
   const syncFromBackend = useCallback(async (apiBase: string) => {
     try {
       const health = await probeBackendHealth(apiBase);
-      const liveState = await getBackendJson<{
-        hms_trace_count?: number;
-        ca3_pair_refcount_size?: number;
-        nsm_node_count?: number;
-        bgpm_policy_count?: number;
-        wm_slot_count?: number;
-        conflict_trace_count?: number;
-      }>(apiBase, '/api/state');
+      const [liveState, recentRes, agentsRes] = await Promise.all([
+        getBackendJson<{
+          semantic_backend?: string;
+          hms_trace_count?: number;
+          ca3_pair_refcount_size?: number;
+          nsm_node_count?: number;
+          nsm_edge_count?: number;
+          bgpm_policy_count?: number;
+          wm_slot_count?: number;
+          conflict_trace_count?: number;
+        }>(apiBase, '/api/state'),
+        getBackendJson<{
+          episodes?: {
+            trace_id: string;
+            created_at_ms: number;
+            source_origin: string;
+            verification_status: VerificationStatus;
+            source_trust_tier: number;
+            summary: string;
+            triples: { subject: string; predicate: string; object: string; source_trace_id?: string }[];
+            tags: string[];
+            salience: number;
+            consolidated: boolean;
+            conflict_links?: string[];
+          }[];
+        }>(apiBase, '/api/episodes/recent?limit=20').catch(() => ({ episodes: undefined })),
+        getBackendJson<{
+          agents?: {
+            id: string;
+            name: string;
+            model_label: string;
+            icon_key?: 'bot' | 'brain' | 'sparkles' | 'terminal';
+            source_trust_tier: number;
+            permissions: 'READ + WRITE' | 'READ ONLY';
+            wm_quota_used: number;
+            wm_quota_max: number;
+            quarantined: boolean;
+            online: boolean;
+          }[];
+        }>(apiBase, '/api/agents').catch(() => ({ agents: undefined })),
+      ]);
 
       setBackend({
         mode: 'connected',
         apiBase,
         latencyMs: health.latencyMs,
+        semanticBackend: liveState.semantic_backend ?? health.semanticBackend,
       });
 
-      setState((prev) => ({
-        ...prev,
-        hmsTraceCount: liveState.hms_trace_count ?? prev.hmsTraceCount,
-        ca3PairRefcountSize: liveState.ca3_pair_refcount_size ?? prev.ca3PairRefcountSize,
-        nsmNodeCount: liveState.nsm_node_count ?? prev.nsmNodeCount,
-        bgpmPolicyCount: liveState.bgpm_policy_count ?? prev.bgpmPolicyCount,
-        wmSlotsUsed: liveState.wm_slot_count ?? prev.wmSlotsUsed,
-        conflictCount: liveState.conflict_trace_count ?? prev.conflictCount,
-      }));
+      setState((prev) => {
+        const mappedEpisodes: EpisodicRecord[] | undefined =
+          recentRes.episodes && recentRes.episodes.length > 0
+            ? recentRes.episodes.map((ep) => {
+                const tripleSummary = ep.triples
+                  .map((t) => `${t.subject} ${t.predicate} ${t.object}`)
+                  .join(' · ');
+                return {
+                  traceId: ep.trace_id,
+                  timestamp: new Date(ep.created_at_ms || Date.now()).toISOString().slice(11, 19),
+                  createdAtMs: ep.created_at_ms || Date.now(),
+                  sourceOrigin: ep.source_origin,
+                  placeAnchorId: `trace:${ep.trace_id}`,
+                  verificationStatus: ep.verification_status,
+                  sourceTrustTier: ep.source_trust_tier,
+                  summary: ep.summary || tripleSummary || `Trace ${ep.trace_id}`,
+                  triples: ep.triples.map((t) => ({
+                    subject: t.subject,
+                    predicate: t.predicate,
+                    object: t.object,
+                    sourceTraceId: t.source_trace_id ?? ep.trace_id,
+                  })),
+                  tags: ep.tags ?? [],
+                  salience: ep.salience ?? 0.5,
+                  consolidated: Boolean(ep.consolidated),
+                  sha256: `live:${ep.trace_id}`,
+                  conflictWith: ep.conflict_links?.[0],
+                };
+              })
+            : undefined;
+
+        const mappedAgents: ConnectedAgent[] | undefined =
+          agentsRes.agents && agentsRes.agents.length > 0
+            ? agentsRes.agents.map((ag) => ({
+                id: ag.id,
+                name: ag.name,
+                modelLabel: ag.model_label,
+                iconKey: ag.icon_key ?? 'bot',
+                sourceTrustTier: ag.source_trust_tier,
+                permissions: ag.permissions,
+                wmQuotaUsed: ag.wm_quota_used,
+                wmQuotaMax: ag.wm_quota_max,
+                quarantined: ag.quarantined,
+                online: ag.online,
+              }))
+            : undefined;
+
+        return {
+          ...prev,
+          hmsTraceCount: liveState.hms_trace_count ?? prev.hmsTraceCount,
+          ca3PairRefcountSize: liveState.ca3_pair_refcount_size ?? prev.ca3PairRefcountSize,
+          nsmNodeCount: liveState.nsm_node_count ?? prev.nsmNodeCount,
+          nsmEdgeCount: liveState.nsm_edge_count ?? prev.nsmEdgeCount,
+          bgpmPolicyCount: liveState.bgpm_policy_count ?? prev.bgpmPolicyCount,
+          wmSlotsUsed: liveState.wm_slot_count ?? prev.wmSlotsUsed,
+          conflictCount: liveState.conflict_trace_count ?? prev.conflictCount,
+          episodes: mappedEpisodes ?? prev.episodes,
+          agents: mappedAgents ?? prev.agents,
+        };
+      });
     } catch (err) {
       setBackend({
         mode: 'error',
@@ -129,7 +218,22 @@ export default function App() {
     });
   }
 
-  function handleExecutePruning() {
+  async function handleExecutePruning() {
+    if (backend.mode === 'connected') {
+      try {
+        const res = await postBackendJson<{ pruned_trace_ids?: string[] }>(
+          backend.apiBase,
+          '/api/prune',
+          {}
+        );
+        await syncFromBackend(backend.apiBase);
+        const count = res.pruned_trace_ids?.length ?? 0;
+        showToast(`Live pruning complete · ${count} trace(s) pruned`);
+        return;
+      } catch {
+        // fall through to local engine
+      }
+    }
     setState((prev) => {
       const res = executeSafePruning(prev);
       showToast(`Safe pruning complete · ${res.prunedCount} stale items pruned`);
@@ -176,7 +280,9 @@ export default function App() {
         trace_id: params.traceId,
         new_facts: [{ subject: params.subject, predicate: params.predicate, object: params.object }],
         trusted_internal: params.trustedInternal,
-      }).catch(() => {});
+      })
+        .then(() => syncFromBackend(backend.apiBase))
+        .catch(() => {});
     }
 
     let result: { accepted: boolean; reason?: string } = { accepted: false, reason: 'Failed' };
@@ -204,7 +310,9 @@ export default function App() {
         text: params.text,
         tags: [params.sourceOrigin],
         trusted_internal: params.trustedInternal,
-      }).catch(() => {});
+      })
+        .then(() => syncFromBackend(backend.apiBase))
+        .catch(() => {});
     }
 
     let traceId: string | null = null;
@@ -223,17 +331,97 @@ export default function App() {
     return { traceId, tripleCount };
   }
 
+  const handleRecallText =
+    backend.mode === 'connected'
+      ? async (query: string) => {
+          try {
+            const res = await postBackendJson<{
+              matched_trace_id: string | null;
+              confidence: string;
+              semantic_triples: { subject: string; predicate: string; object: string; source_trace_id?: string }[];
+              llm_context: string;
+              ca3_score: number;
+              reconstructed_gap_ratio: number;
+              matched_text: string;
+              semantic_backend?: string;
+            }>(backend.apiBase, '/api/recall_text', { text: query, top_k: 5 });
+
+            const tripleText = (res.semantic_triples ?? [])
+              .map((t) => `${t.subject} ${t.predicate} ${t.object}`)
+              .join(' · ');
+            const matchedEp = res.matched_trace_id
+              ? state.episodes.find((ep) => ep.traceId === res.matched_trace_id)
+              : undefined;
+
+            return {
+              matchedTraceId: res.matched_trace_id,
+              confidence: Number((res.ca3_score || 0.72).toFixed(2)),
+              verified: res.confidence === 'VERIFIED' || res.confidence === 'PROBABLE',
+              gapRatioPct: Math.max(0, Math.min(100, Math.round((res.reconstructed_gap_ratio ?? 0.1) * 100))),
+              summary:
+                res.matched_text ||
+                tripleText ||
+                res.llm_context ||
+                'No matching episodic trace found in live CA3 store.',
+              sourceOrigin: matchedEp?.sourceOrigin ?? (res.matched_trace_id ? 'TRUSTED_INTERNAL' : 'semantic_prior'),
+              trustTier: matchedEp?.sourceTrustTier ?? (res.confidence === 'VERIFIED' ? 0.94 : 0.65),
+              sequenceEpoch: res.matched_trace_id ? `trace:${res.matched_trace_id}` : 'semantic_prior',
+              semanticBackend: res.semantic_backend,
+            };
+          } catch {
+            return null;
+          }
+        }
+      : undefined;
+
+  const handleQueryPolicy =
+    backend.mode === 'connected'
+      ? async (tokens: string[]): Promise<ProceduralPolicy | null> => {
+          try {
+            const res = await postBackendJson<{
+              status: string;
+              policy: {
+                policy_id: string;
+                expected_reward: number;
+                action_sequence: string[];
+                trigger_tags: string[];
+              } | null;
+            }>(backend.apiBase, '/api/policy/select', {
+              context_cues: [],
+              tags: tokens,
+              goal: '',
+            });
+            if (!res.policy) return null;
+            return {
+              policyId: res.policy.policy_id,
+              qValueEstimate: res.policy.expected_reward,
+              actionSequence: res.policy.action_sequence,
+              triggerTags: res.policy.trigger_tags,
+            };
+          } catch {
+            return null;
+          }
+        }
+      : undefined;
+
   function handleUpdateAgentTrust(agentId: string, trust: number) {
     setState((prev) => ({
       ...prev,
       agents: prev.agents.map((a) => (a.id === agentId ? { ...a, sourceTrustTier: trust } : a)),
     }));
+    if (backend.mode === 'connected') {
+      postBackendJson(backend.apiBase, '/api/agents', {
+        agent_id: agentId,
+        source_trust_tier: trust,
+      }).catch(() => {});
+    }
   }
 
   function handleToggleAgentQuarantine(agentId: string) {
+    let nextQuarantined = true;
     setState((prev) => {
       const target = prev.agents.find((a) => a.id === agentId);
-      const nextQuarantined = target ? !target.quarantined : true;
+      nextQuarantined = target ? !target.quarantined : true;
       showToast(`${target?.name ?? agentId} ${nextQuarantined ? 'quarantined' : 'restored'}`);
       return {
         ...prev,
@@ -248,6 +436,12 @@ export default function App() {
         ),
       };
     });
+    if (backend.mode === 'connected') {
+      postBackendJson(backend.apiBase, '/api/agents', {
+        agent_id: agentId,
+        quarantined: nextQuarantined,
+      }).catch(() => {});
+    }
   }
 
   function handleAddClient(name: string, modelLabel: string, trust: number) {
@@ -270,6 +464,15 @@ export default function App() {
         },
       ],
     }));
+    if (backend.mode === 'connected') {
+      postBackendJson(backend.apiBase, '/api/agents', {
+        agent_id: id,
+        name,
+        model_label: modelLabel,
+        source_trust_tier: trust,
+        quarantined: trust < 0.5,
+      }).catch(() => {});
+    }
     showToast(`Registered MCP client: ${name}`);
   }
 
@@ -290,6 +493,7 @@ export default function App() {
       {activeView === 'retrieval' && (
         <RetrievalAudit
           state={state}
+          onRecallText={handleRecallText}
           onReconsolidate={handleReconsolidate}
           onNotify={showToast}
         />
@@ -314,6 +518,7 @@ export default function App() {
         <TraceSimulator
           state={state}
           onEncodeFreeText={handleEncodeFreeText}
+          onQueryPolicy={handleQueryPolicy}
           onNotify={showToast}
         />
       )}

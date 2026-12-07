@@ -1,0 +1,66 @@
+name: SYNAPSE-CLS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-backend-test:
+    name: Python Core & API Tests
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Syntax & static error check
+        run: |
+          python -m py_compile synapse_cls.py semantic_flyhash.py inverted_index.py sqlite_store.py synapse_server.py
+          ruff check --select E9,F63,F7,F82 .
+
+      - name: Run core smoke tests & pytest suite
+        run: |
+          python synapse_cls.py
+          python -m unittest test_v3_flyhash.py -v
+          pytest
+
+  frontend-build:
+    name: Observatory UI Typecheck & Vite Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Run frontend engine unit tests
+        run: npx --yes tsx --test src/engine/synapseEngine.test.ts src/engine/setupGenerator.test.ts
+
+      - name: Build production bundle
+        run: npm run build

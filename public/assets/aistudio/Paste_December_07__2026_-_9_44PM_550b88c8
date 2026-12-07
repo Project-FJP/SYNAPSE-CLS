@@ -1,0 +1,1754 @@
+#!/usr/bin/env python3
+"""SYNAPSE-CLS ZIP-Generator – Teil 1 von 3 (Fundament, Storage-WAL, SDR & Index)."""
+from pathlib import Path
+
+BASE_DIR = Path("synapse_cls")
+
+FILES: dict[str, str] = {
+    "pyproject.toml": r'''
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "synapse-cls"
+version = "0.1.0"
+description = "Two-tier cognitive hybrid memory system (RAM compute kernel + SQLite WAL persistence)"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26,<3.0",
+    "pydantic>=2.6,<3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+api = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+]
+mcp = [
+    "mcp>=1.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["synapse_cls*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+''',
+    "synapse_cls/__init__.py": r'''
+from synapse_cls.config import SynapseConfig
+from synapse_cls.core.engine import (
+    BackgroundSleepScheduler,
+    EpisodeNotFoundError,
+    GovernanceDeniedError,
+    RateLimitExceededError,
+    SynapseEngine,
+)
+from synapse_cls.models import (
+    AgentPolicy,
+    AuditOperation,
+    ConfidenceVerdict,
+    ConflictLink,
+    ConflictResolutionState,
+    ConsolidationResult,
+    ContextMetadata,
+    EpisodeStatus,
+    IndexCandidate,
+    ProceduralPolicySummary,
+    ProvenanceRecord,
+    PruningResult,
+    RecallResult,
+    ReconsolidateResult,
+    RecordType,
+    RememberResult,
+    SDREncodingResult,
+    SemanticTriple,
+    TrustBucket,
+    UnlearnResult,
+    canonical_json,
+    compute_episode_content_hash,
+)
+
+__all__ = [
+    "AgentPolicy",
+    "AuditOperation",
+    "BackgroundSleepScheduler",
+    "ConfidenceVerdict",
+    "ConflictLink",
+    "ConflictResolutionState",
+    "ConsolidationResult",
+    "ContextMetadata",
+    "EpisodeNotFoundError",
+    "EpisodeStatus",
+    "GovernanceDeniedError",
+    "IndexCandidate",
+    "ProceduralPolicySummary",
+    "ProvenanceRecord",
+    "PruningResult",
+    "RateLimitExceededError",
+    "RecallResult",
+    "ReconsolidateResult",
+    "RecordType",
+    "RememberResult",
+    "SDREncodingResult",
+    "SemanticTriple",
+    "SynapseConfig",
+    "SynapseEngine",
+    "TrustBucket",
+    "UnlearnResult",
+    "canonical_json",
+    "compute_episode_content_hash",
+]
+''',
+    "synapse_cls/config.py": r'''
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class SynapseConfig(BaseModel):
+    """Zentrale, unveränderliche Konfiguration für SYNAPSE-CLS."""
+
+    model_config = ConfigDict(frozen=True)
+
+    # --- 8.192-Bit-SDR-Layout (~0,78 % Sparsity => max. 64 Bits) ---
+    total_bits: int = Field(default=8192)
+    symbol_start: int = Field(default=0, ge=0)
+    symbol_size: int = Field(default=3072, gt=0)
+    symbol_k: int = Field(default=24, gt=0)
+    symbol_slots_per_token: int = Field(default=6, gt=0)
+
+    semantic_start: int = Field(default=3072, ge=0)
+    semantic_size: int = Field(default=3072, gt=0)
+    semantic_k: int = Field(default=24, gt=0)
+
+    context_start: int = Field(default=6144, ge=0)
+    context_size: int = Field(default=2048, gt=0)
+    context_k: int = Field(default=16, gt=0)
+    context_slots_per_token: int = Field(default=4, gt=0)
+
+    # --- Lokaler Feature-Vectorizer & FlyHash ---
+    feature_dim: int = Field(default=1024, gt=0)
+    fly_projection_density: float = Field(default=0.10, gt=0.0, le=0.5)
+    fly_seed: int = Field(default=0x51A95E01)
+    ngram_min: int = Field(default=3, ge=2)
+    ngram_max: int = Field(default=5, ge=2)
+
+    # --- InvertedSDRIndex & Subraum-Gewichtung ---
+    symbol_weight: float = Field(default=1.5, gt=0.0)
+    semantic_weight: float = Field(default=1.0, gt=0.0)
+    context_weight: float = Field(default=0.75, gt=0.0)
+    min_candidate_overlap: int = Field(default=4, ge=1)
+    default_top_k: int = Field(default=20, ge=1)
+
+    # --- Predictive Coding, DG & CA3 ---
+    salience_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
+    dg_max_overlap_ratio: float = Field(default=0.45, ge=0.0, le=1.0)
+    ca3_max_iterations: int = Field(default=5, ge=1, le=32)
+    ca3_query_clamp_gamma: float = Field(default=0.35, ge=0.0)
+    ca3_max_active_episodes: int = Field(default=10000, ge=100)
+
+    # --- Schlaf-Konsolidierung, Kompression & Pruning ---
+    idle_sleep_seconds: int = Field(default=300, ge=1)
+    sleep_interleave_ratio_new: int = Field(default=4, ge=1)
+    sleep_interleave_ratio_old: int = Field(default=2, ge=1)
+    sleep_learning_rate: float = Field(default=0.15, gt=0.0, le=1.0)
+    td_learning_rate: float = Field(default=0.25, gt=0.0, le=1.0)
+    routine_merge_overlap_threshold: float = Field(default=0.80, gt=0.0, le=1.0)
+    compression_stage_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    retention_prune_threshold: float = Field(default=0.25, ge=0.0, le=1.0)
+    pruning_max_error_increase: float = Field(default=0.04, gt=0.0, le=1.0)
+
+    # --- Rekonstruktions-Konfidenz & Working Memory ---
+    gap_ratio_secured_max: float = Field(default=0.15, ge=0.0, le=1.0)
+    gap_ratio_probable_max: float = Field(default=0.40, ge=0.0, le=1.0)
+    working_memory_capacity: int = Field(default=16, ge=1, le=128)
+    working_memory_ttl_seconds: int = Field(default=1800, ge=1)
+
+    # --- SQLite-WAL-Betriebsparameter ---
+    busy_timeout_ms: int = Field(default=5000, ge=100)
+    wal_autocheckpoint: int = Field(default=1000, ge=1)
+    reader_pool_size: int = Field(default=4, ge=1, le=64)
+
+    @model_validator(mode="after")
+    def _validate_layout(self) -> SynapseConfig:
+        if self.total_bits % 8 != 0:
+            raise ValueError("total_bits muss durch 8 teilbar sein.")
+        if self.symbol_start != 0:
+            raise ValueError("symbol_start muss 0 sein.")
+        if self.semantic_start != self.symbol_start + self.symbol_size:
+            raise ValueError("semantic_start muss direkt auf den Symbol-Subraum folgen.")
+        if self.context_start != self.semantic_start + self.semantic_size:
+            raise ValueError("context_start muss direkt auf den Semantik-Subraum folgen.")
+        if self.context_start + self.context_size != self.total_bits:
+            raise ValueError("Die drei Subräume müssen zusammen exakt total_bits abdecken.")
+        if self.ngram_min > self.ngram_max:
+            raise ValueError("ngram_min darf nicht größer als ngram_max sein.")
+        if self.gap_ratio_secured_max >= self.gap_ratio_probable_max:
+            raise ValueError("gap_ratio_secured_max muss kleiner als gap_ratio_probable_max sein.")
+        return self
+
+    @property
+    def sdr_byte_length(self) -> int:
+        return self.total_bits // 8
+''',
+    "synapse_cls/models.py": r'''
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class TrustBucket(str, Enum):
+    """Monotone Vertrauenshierarchie für Akteure, Knoten und Rekonsolidierung."""
+
+    UNVERIFIED_CHAT = "UNVERIFIED_CHAT"
+    VERIFIED_AGENT = "VERIFIED_AGENT"
+    SYSTEM_UI = "SYSTEM_UI"
+    TRUSTED_INTERNAL = "TRUSTED_INTERNAL"
+
+    @property
+    def rank(self) -> int:
+        return _TRUST_RANK[self]
+
+    @property
+    def default_ca3_weight(self) -> float:
+        return _TRUST_CA3_WEIGHT[self]
+
+    def can_override(self, existing: TrustBucket) -> bool:
+        return self.rank >= existing.rank
+
+
+_TRUST_RANK: dict[TrustBucket, int] = {
+    TrustBucket.UNVERIFIED_CHAT: 1,
+    TrustBucket.VERIFIED_AGENT: 2,
+    TrustBucket.SYSTEM_UI: 3,
+    TrustBucket.TRUSTED_INTERNAL: 4,
+}
+
+_TRUST_CA3_WEIGHT: dict[TrustBucket, float] = {
+    TrustBucket.UNVERIFIED_CHAT: 0.40,
+    TrustBucket.VERIFIED_AGENT: 0.75,
+    TrustBucket.SYSTEM_UI: 0.85,
+    TrustBucket.TRUSTED_INTERNAL: 1.00,
+}
+
+
+class EpisodeStatus(str, Enum):
+    ACTIVE = "ACTIVE"
+    QUARANTINED = "QUARANTINED"
+    CORRUPTED = "CORRUPTED"
+
+
+class ConflictResolutionState(str, Enum):
+    OPEN = "OPEN"
+    RECONSOLIDATED = "RECONSOLIDATED"
+    REJECTED = "REJECTED"
+
+
+class ConfidenceVerdict(str, Enum):
+    GESICHERT = "gesichert"
+    WAHRSCHEINLICH = "wahrscheinlich"
+    REKONSTRUIERT_UNSICHER = "rekonstruiert/unsicher"
+
+
+class RecordType(str, Enum):
+    EPISODIC = "episodic"
+    SEMANTIC = "semantic"
+
+
+class AuditOperation(str, Enum):
+    REMEMBER = "REMEMBER"
+    RECALL = "RECALL"
+    SLEEP = "SLEEP"
+    RECONSOLIDATE = "RECONSOLIDATE"
+    PRUNE = "PRUNE"
+    PRUNE_ROLLBACK = "PRUNE_ROLLBACK"
+    UNLEARN = "UNLEARN"
+    CORRUPTION_DETECTED = "CORRUPTION_DETECTED"
+    GOVERNANCE_DENIED = "GOVERNANCE_DENIED"
+    POLICY_UPDATED = "POLICY_UPDATED"
+
+
+class SemanticTriple(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    subject: str = Field(min_length=1)
+    predicate: str = Field(min_length=1)
+    object: str = Field(min_length=1)
+    source_episode_ids: tuple[str, ...] = Field(default_factory=tuple)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
+class ContextMetadata(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    timestamp: int | None = None
+    location: str | None = None
+    session_id: str | None = None
+    agent_id: str | None = None
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class SDREncodingResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    sdr_blob: bytes
+    active_bits: tuple[int, ...]
+    symbol_bits: tuple[int, ...]
+    semantic_bits: tuple[int, ...]
+    context_bits: tuple[int, ...]
+
+    @field_validator("sdr_blob")
+    @classmethod
+    def _validate_blob_size(cls, value: bytes) -> bytes:
+        if len(value) != 1024:
+            raise ValueError(f"sdr_blob muss exakt 1024 Bytes lang sein, erhalten: {len(value)}")
+        return value
+
+
+class IndexCandidate(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    record_type: RecordType
+    record_id: str
+    score: float
+    raw_overlap: int
+    symbol_overlap: int
+    semantic_overlap: int
+    context_overlap: int
+
+
+class AgentPolicy(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    agent_id: str
+    max_trust_bucket: TrustBucket
+    can_write: bool = True
+    can_reconsolidate: bool = False
+    can_unlearn: bool = False
+    is_quarantined: bool = False
+    rate_limit_per_min: int = Field(default=120, ge=0)
+    updated_at: int
+
+
+class ConflictLink(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    conflict_id: str
+    new_episode_id: str
+    existing_target_id: str
+    conflict_reason: str
+    resolution_state: ConflictResolutionState = ConflictResolutionState.OPEN
+    created_at: int
+
+
+class ProvenanceRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    record_type: RecordType
+    record_id: str
+    agent_id: str | None = None
+    created_at: int | None = None
+    trust_bucket: TrustBucket
+    conflict_ids: tuple[str, ...] = Field(default_factory=tuple)
+
+
+class RememberResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    accepted: bool
+    episode_id: str | None = None
+    dropped_by_predictive_coding: bool = False
+    salience: float = Field(ge=0.0, le=1.0)
+    trust_bucket: TrustBucket | None = None
+    content_hash: str | None = None
+    dg_separated: bool = False
+    conflict_ids: tuple[str, ...] = Field(default_factory=tuple)
+
+
+class RecallResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    semantic_triples: tuple[SemanticTriple, ...]
+    reconstructed_gap_ratio: float = Field(ge=0.0, le=1.0)
+    verdict: ConfidenceVerdict
+    provenance: tuple[ProvenanceRecord, ...]
+    completed_bits: tuple[int, ...] = Field(default_factory=tuple)
+    corrupted_ids_detected: tuple[str, ...] = Field(default_factory=tuple)
+    latency_ms: float = Field(ge=0.0)
+
+
+class ConsolidationResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    cycles_run: int = Field(ge=0)
+    episodes_replayed: int = Field(ge=0)
+    interleaved_semantic_nodes: int = Field(ge=0)
+    nodes_upserted: int = Field(ge=0)
+    edges_upserted: int = Field(ge=0)
+    policies_created: int = Field(ge=0)
+    policies_merged: int = Field(ge=0)
+    trust_downgrades_blocked: int = Field(ge=0)
+    corrupted_detected: int = Field(ge=0)
+
+
+class ReconsolidateResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    episode_id: str
+    new_content_hash: str
+    trust_bucket: TrustBucket
+    conflicts_resolved: tuple[str, ...] = Field(default_factory=tuple)
+    semantic_nodes_updated: tuple[str, ...] = Field(default_factory=tuple)
+
+
+class PruningResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    compressed_episodes: int = Field(ge=0)
+    pruned_hippocampal_indices: int = Field(ge=0)
+    pruned_semantic_edges: int = Field(ge=0)
+    rolled_back: bool = False
+    rollback_reason: str | None = None
+    baseline_error_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+    post_prune_error_rate: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+class UnlearnResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    tag: str
+    deleted_episodes: int = Field(ge=0)
+    deleted_semantic_nodes: int = Field(ge=0)
+    cleaned_mixed_nodes: int = Field(ge=0)
+    deleted_semantic_edges: int = Field(ge=0)
+    cleaned_procedural_policies: int = Field(ge=0)
+    wal_checkpoint_pages: tuple[int, int, int] = (0, 0, 0)
+
+
+class ProceduralPolicySummary(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    policy_id: str
+    action_plan: list[dict[str, Any]]
+    q_value: float
+    success_rate: float
+    execution_count: int
+    stiffness: float
+    source_episode_ids: tuple[str, ...]
+    updated_at: int
+
+
+def canonical_json(data: Any) -> str:
+    """Deterministische JSON-Serialisierung ohne Whitespace- oder Key-Order-Varianz."""
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def compute_episode_content_hash(
+    episode_id: str,
+    sdr_blob: bytes,
+    canonical_triples: list[SemanticTriple] | list[dict[str, Any]],
+    agent_id: str,
+    trust_bucket: TrustBucket | str,
+    created_at: int,
+    context_meta: ContextMetadata | dict[str, Any],
+) -> str:
+    """Berechnet den kanonischen SHA-256-Hash mit längenpräfigiertem Framing."""
+    triples_payload = [
+        t.model_dump(mode="json") if isinstance(t, SemanticTriple) else t
+        for t in canonical_triples
+    ]
+    ctx_payload = (
+        context_meta.model_dump(mode="json")
+        if isinstance(context_meta, ContextMetadata)
+        else context_meta
+    )
+    trust_str = trust_bucket.value if isinstance(trust_bucket, TrustBucket) else str(trust_bucket)
+
+    frames: list[bytes] = [
+        episode_id.encode("utf-8"),
+        sdr_blob,
+        canonical_json(triples_payload).encode("utf-8"),
+        agent_id.encode("utf-8"),
+        trust_str.encode("ascii"),
+        str(created_at).encode("ascii"),
+        canonical_json(ctx_payload).encode("utf-8"),
+    ]
+
+    hasher = hashlib.sha256()
+    for frame in frames:
+        hasher.update(struct.pack(">I", len(frame)))
+        hasher.update(frame)
+    return hasher.hexdigest()
+''',
+    "synapse_cls/core/__init__.py": r'''
+from synapse_cls.core.engine import (
+    BackgroundSleepScheduler,
+    EpisodeNotFoundError,
+    GovernanceDeniedError,
+    RateLimitExceededError,
+    SynapseEngine,
+)
+from synapse_cls.core.hippocampus import HippocampalMemorySystem
+from synapse_cls.core.index import InvertedSDRIndex
+from synapse_cls.core.procedural import (
+    BasalGangliaProceduralMemory,
+    ProceduralPolicyRecord,
+)
+from synapse_cls.core.sdr import (
+    FeatureVectorizer,
+    FlyHash,
+    SDREncoder,
+    SignedNGramFeatureVectorizer,
+    pack_bits,
+    unpack_bits,
+)
+from synapse_cls.core.semantic import (
+    NeocorticalSemanticMemory,
+    SemanticEdgeRecord,
+    SemanticNodeRecord,
+    compute_consensus_prototype,
+)
+from synapse_cls.core.storage import SQLiteWALManager, WriteTransactionContext
+from synapse_cls.core.working_memory import WorkingMemoryBuffer, WorkingMemorySlot
+
+__all__ = [
+    "BackgroundSleepScheduler",
+    "BasalGangliaProceduralMemory",
+    "EpisodeNotFoundError",
+    "FeatureVectorizer",
+    "FlyHash",
+    "GovernanceDeniedError",
+    "HippocampalMemorySystem",
+    "InvertedSDRIndex",
+    "NeocorticalSemanticMemory",
+    "ProceduralPolicyRecord",
+    "RateLimitExceededError",
+    "SDREncoder",
+    "SQLiteWALManager",
+    "SemanticEdgeRecord",
+    "SemanticNodeRecord",
+    "SignedNGramFeatureVectorizer",
+    "SynapseEngine",
+    "WorkingMemoryBuffer",
+    "WorkingMemorySlot",
+    "WriteTransactionContext",
+    "compute_consensus_prototype",
+    "pack_bits",
+    "unpack_bits",
+]
+''',
+    "synapse_cls/core/storage.py": r'''
+from __future__ import annotations
+
+import queue
+import re
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from synapse_cls.config import SynapseConfig
+from synapse_cls.models import AuditOperation, TrustBucket, canonical_json
+
+_SAVEPOINT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS episodic_traces (
+        episode_id           TEXT PRIMARY KEY,
+        agent_id             TEXT NOT NULL,
+        sdr_blob             BLOB NOT NULL CHECK(length(sdr_blob) = 1024),
+        active_bits_json     TEXT NOT NULL,
+        context_meta_json    TEXT NOT NULL,
+        canonical_triples    TEXT NOT NULL,
+        raw_summary_ref      TEXT,
+        trust_bucket         TEXT NOT NULL CHECK(trust_bucket IN ('UNVERIFIED_CHAT','VERIFIED_AGENT','SYSTEM_UI','TRUSTED_INTERNAL')),
+        consolidation_stage  REAL NOT NULL DEFAULT 0.0 CHECK(consolidation_stage >= 0.0 AND consolidation_stage <= 1.0),
+        is_labilized         INTEGER NOT NULL DEFAULT 0 CHECK(is_labilized IN (0, 1)),
+        status               TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','QUARANTINED','CORRUPTED')),
+        tags_json            TEXT NOT NULL DEFAULT '[]',
+        content_hash         TEXT NOT NULL CHECK(length(content_hash) = 64),
+        created_at           INTEGER NOT NULL,
+        updated_at           INTEGER NOT NULL
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_ep_status ON episodic_traces(status, consolidation_stage);",
+    "CREATE INDEX IF NOT EXISTS idx_ep_created ON episodic_traces(created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_ep_agent ON episodic_traces(agent_id, status);",
+    """
+    CREATE TABLE IF NOT EXISTS hippocampal_indices (
+        episode_id           TEXT PRIMARY KEY,
+        dg_separated_bits    TEXT NOT NULL,
+        ca3_attractor_seed   TEXT NOT NULL,
+        prev_episode_id      TEXT,
+        next_episode_id      TEXT,
+        replay_priority      REAL NOT NULL DEFAULT 0.5 CHECK(replay_priority >= 0.0),
+        retention_score      REAL NOT NULL DEFAULT 1.0 CHECK(retention_score >= 0.0),
+        is_protected         INTEGER NOT NULL DEFAULT 0 CHECK(is_protected IN (0, 1)),
+        last_replayed_at     INTEGER,
+        FOREIGN KEY (episode_id) REFERENCES episodic_traces(episode_id) ON DELETE CASCADE
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hip_replay ON hippocampal_indices(replay_priority DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_hip_retention ON hippocampal_indices(is_protected, retention_score);",
+    """
+    CREATE TABLE IF NOT EXISTS ca3_weights (
+        bit_low              INTEGER NOT NULL CHECK(bit_low >= 0 AND bit_low <= 8191),
+        bit_high             INTEGER NOT NULL CHECK(bit_high >= 0 AND bit_high <= 8191 AND bit_low < bit_high),
+        weight_sum           REAL NOT NULL DEFAULT 0.0,
+        ref_count            INTEGER NOT NULL DEFAULT 0 CHECK(ref_count >= 0),
+        effective_weight     REAL NOT NULL DEFAULT 0.0,
+        PRIMARY KEY (bit_low, bit_high)
+    ) WITHOUT ROWID;
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS semantic_nodes (
+        node_id              TEXT PRIMARY KEY,
+        label                TEXT NOT NULL,
+        prototype_sdr_blob   BLOB NOT NULL CHECK(length(prototype_sdr_blob) = 1024),
+        canonical_triples    TEXT NOT NULL,
+        trust_bucket         TEXT NOT NULL CHECK(trust_bucket IN ('UNVERIFIED_CHAT','VERIFIED_AGENT','SYSTEM_UI','TRUSTED_INTERNAL')),
+        support_count        INTEGER NOT NULL DEFAULT 1 CHECK(support_count >= 0),
+        support_episode_ids  TEXT NOT NULL DEFAULT '[]',
+        is_protected         INTEGER NOT NULL DEFAULT 0 CHECK(is_protected IN (0, 1)),
+        retention_score      REAL NOT NULL DEFAULT 1.0 CHECK(retention_score >= 0.0),
+        updated_at           INTEGER NOT NULL
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_sem_node_label ON semantic_nodes(label);",
+    """
+    CREATE TABLE IF NOT EXISTS semantic_node_provenance (
+        node_id              TEXT NOT NULL,
+        episode_id           TEXT NOT NULL,
+        PRIMARY KEY (node_id, episode_id),
+        FOREIGN KEY (node_id) REFERENCES semantic_nodes(node_id) ON DELETE CASCADE,
+        FOREIGN KEY (episode_id) REFERENCES episodic_traces(episode_id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_snp_episode ON semantic_node_provenance(episode_id);",
+    """
+    CREATE TABLE IF NOT EXISTS semantic_edges (
+        edge_id              TEXT PRIMARY KEY,
+        source_node_id       TEXT NOT NULL,
+        target_node_id       TEXT NOT NULL,
+        relation_type        TEXT NOT NULL,
+        weight               REAL NOT NULL DEFAULT 0.5,
+        trust_bucket         TEXT NOT NULL CHECK(trust_bucket IN ('UNVERIFIED_CHAT','VERIFIED_AGENT','SYSTEM_UI','TRUSTED_INTERNAL')),
+        support_episode_ids  TEXT NOT NULL DEFAULT '[]',
+        retention_score      REAL NOT NULL DEFAULT 1.0 CHECK(retention_score >= 0.0),
+        is_protected         INTEGER NOT NULL DEFAULT 0 CHECK(is_protected IN (0, 1)),
+        FOREIGN KEY (source_node_id) REFERENCES semantic_nodes(node_id) ON DELETE CASCADE,
+        FOREIGN KEY (target_node_id) REFERENCES semantic_nodes(node_id) ON DELETE CASCADE
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_sem_edge_src ON semantic_edges(source_node_id, relation_type);",
+    "CREATE INDEX IF NOT EXISTS idx_sem_edge_tgt ON semantic_edges(target_node_id);",
+    "CREATE INDEX IF NOT EXISTS idx_sem_edge_ret ON semantic_edges(is_protected, retention_score);",
+    """
+    CREATE TABLE IF NOT EXISTS semantic_edge_provenance (
+        edge_id              TEXT NOT NULL,
+        episode_id           TEXT NOT NULL,
+        PRIMARY KEY (edge_id, episode_id),
+        FOREIGN KEY (edge_id) REFERENCES semantic_edges(edge_id) ON DELETE CASCADE,
+        FOREIGN KEY (episode_id) REFERENCES episodic_traces(episode_id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_sep_episode ON semantic_edge_provenance(episode_id);",
+    """
+    CREATE TABLE IF NOT EXISTS conflict_links (
+        conflict_id          TEXT PRIMARY KEY,
+        new_episode_id       TEXT NOT NULL,
+        existing_target_id   TEXT NOT NULL,
+        conflict_reason      TEXT NOT NULL,
+        resolution_state     TEXT NOT NULL DEFAULT 'OPEN' CHECK(resolution_state IN ('OPEN','RECONSOLIDATED','REJECTED')),
+        created_at           INTEGER NOT NULL,
+        FOREIGN KEY (new_episode_id) REFERENCES episodic_traces(episode_id) ON DELETE CASCADE
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_conflict_state ON conflict_links(resolution_state, created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_conflict_target ON conflict_links(existing_target_id);",
+    """
+    CREATE TABLE IF NOT EXISTS procedural_policies (
+        policy_id            TEXT PRIMARY KEY,
+        trigger_sdr_blob     BLOB NOT NULL CHECK(length(trigger_sdr_blob) = 1024),
+        action_plan_json     TEXT NOT NULL,
+        q_value              REAL NOT NULL DEFAULT 0.0,
+        success_rate         REAL NOT NULL DEFAULT 0.0 CHECK(success_rate >= 0.0 AND success_rate <= 1.0),
+        execution_count      INTEGER NOT NULL DEFAULT 0 CHECK(execution_count >= 0),
+        stiffness            REAL NOT NULL DEFAULT 0.1 CHECK(stiffness >= 0.0 AND stiffness <= 1.0),
+        source_episode_ids   TEXT NOT NULL DEFAULT '[]',
+        updated_at           INTEGER NOT NULL
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS procedural_policy_provenance (
+        policy_id            TEXT NOT NULL,
+        episode_id           TEXT NOT NULL,
+        PRIMARY KEY (policy_id, episode_id),
+        FOREIGN KEY (policy_id) REFERENCES procedural_policies(policy_id) ON DELETE CASCADE,
+        FOREIGN KEY (episode_id) REFERENCES episodic_traces(episode_id) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_ppp_episode ON procedural_policy_provenance(episode_id);",
+    """
+    CREATE TABLE IF NOT EXISTS agent_policies (
+        agent_id             TEXT PRIMARY KEY,
+        max_trust_bucket     TEXT NOT NULL CHECK(max_trust_bucket IN ('UNVERIFIED_CHAT','VERIFIED_AGENT','SYSTEM_UI','TRUSTED_INTERNAL')),
+        can_write            INTEGER NOT NULL DEFAULT 1 CHECK(can_write IN (0, 1)),
+        can_reconsolidate    INTEGER NOT NULL DEFAULT 0 CHECK(can_reconsolidate IN (0, 1)),
+        can_unlearn          INTEGER NOT NULL DEFAULT 0 CHECK(can_unlearn IN (0, 1)),
+        is_quarantined       INTEGER NOT NULL DEFAULT 0 CHECK(is_quarantined IN (0, 1)),
+        rate_limit_per_min   INTEGER NOT NULL DEFAULT 120 CHECK(rate_limit_per_min >= 0),
+        updated_at           INTEGER NOT NULL
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS audit_log (
+        log_id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp            INTEGER NOT NULL,
+        agent_id             TEXT NOT NULL,
+        operation            TEXT NOT NULL,
+        target_id            TEXT,
+        details_json         TEXT NOT NULL
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(timestamp DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_audit_op_target ON audit_log(operation, target_id);",
+    """
+    CREATE TABLE IF NOT EXISTS validation_anchors (
+        anchor_id            TEXT PRIMARY KEY,
+        query_text           TEXT NOT NULL,
+        query_symbols_json   TEXT NOT NULL DEFAULT '[]',
+        expected_target_id   TEXT NOT NULL,
+        min_confidence       REAL NOT NULL DEFAULT 0.75 CHECK(min_confidence >= 0.0 AND min_confidence <= 1.0),
+        is_protected_fact    INTEGER NOT NULL DEFAULT 1 CHECK(is_protected_fact IN (0, 1)),
+        created_at           INTEGER NOT NULL
+    );
+    """,
+)
+
+DEFAULT_AGENT_POLICIES: tuple[tuple[str, str, int, int, int, int, int], ...] = (
+    ("system_admin", TrustBucket.TRUSTED_INTERNAL.value, 1, 1, 1, 0, 10000),
+    ("hermes", TrustBucket.TRUSTED_INTERNAL.value, 1, 1, 0, 0, 600),
+    ("claude", TrustBucket.VERIFIED_AGENT.value, 1, 0, 0, 0, 300),
+    ("chatgpt", TrustBucket.UNVERIFIED_CHAT.value, 1, 0, 0, 0, 60),
+    ("dashboard_ui", TrustBucket.SYSTEM_UI.value, 0, 0, 0, 0, 600),
+)
+
+
+class WriteTransactionContext:
+    """Kapselt eine laufende SQLite-Schreibtransaktion samt Write-Through-RAM-Callbacks und CA3-Overlay."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self._post_commit_callbacks: list[Callable[[], None]] = []
+        self.ca3_staged_pairs: dict[tuple[int, int], tuple[float, int]] = {}
+        self.ca3_staged_evictions: set[str] = set()
+
+    def after_commit(self, callback: Callable[[], None]) -> None:
+        self._post_commit_callbacks.append(callback)
+
+    @contextmanager
+    def savepoint(self, name: str) -> Iterator[None]:
+        if not _SAVEPOINT_RE.match(name):
+            raise ValueError(f"Ungültiger Savepoint-Name: {name!r}")
+        checkpoint_idx = len(self._post_commit_callbacks)
+        pairs_snapshot = dict(self.ca3_staged_pairs)
+        evictions_snapshot = set(self.ca3_staged_evictions)
+        self.conn.execute(f"SAVEPOINT {name}")
+        try:
+            yield
+        except BaseException:
+            self.conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+            self.conn.execute(f"RELEASE SAVEPOINT {name}")
+            del self._post_commit_callbacks[checkpoint_idx:]
+            self.ca3_staged_pairs = pairs_snapshot
+            self.ca3_staged_evictions = evictions_snapshot
+            raise
+        else:
+            self.conn.execute(f"RELEASE SAVEPOINT {name}")
+
+    def _run_post_commit(self) -> None:
+        callbacks = self._post_commit_callbacks
+        self._post_commit_callbacks = []
+        self.ca3_staged_pairs.clear()
+        self.ca3_staged_evictions.clear()
+        for cb in callbacks:
+            cb()
+
+    def _discard_callbacks(self) -> None:
+        self._post_commit_callbacks.clear()
+        self.ca3_staged_pairs.clear()
+        self.ca3_staged_evictions.clear()
+
+
+class SQLiteWALManager:
+    """Single-Writer / Multi-Reader WAL-Manager für synapse.db."""
+
+    def __init__(self, db_path: str | Path, config: SynapseConfig | None = None) -> None:
+        raw_path = str(db_path)
+        if raw_path == ":memory:" or raw_path.startswith("file::memory:"):
+            raise ValueError("SQLiteWALManager benötigt einen dateibasierten Pfad.")
+        self.db_path = Path(db_path).resolve()
+        self.config = config or SynapseConfig()
+        self._write_lock = threading.RLock()
+        self._closed = False
+        self._writer_conn: sqlite3.Connection | None = None
+        self._reader_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(
+            maxsize=self.config.reader_pool_size
+        )
+
+    def initialize(self) -> None:
+        with self._write_lock:
+            if self._closed:
+                raise RuntimeError("SQLiteWALManager wurde bereits geschlossen.")
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            if self._writer_conn is None:
+                self._writer_conn = self._open_writer_connection()
+
+            conn = self._writer_conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                for stmt in DDL_STATEMENTS:
+                    conn.execute(stmt)
+                now = int(time.time())
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO agent_policies (
+                        agent_id, max_trust_bucket, can_write, can_reconsolidate,
+                        can_unlearn, is_quarantined, rate_limit_per_min, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [(*row, now) for row in DEFAULT_AGENT_POLICIES],
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+            self._warm_reader_pool()
+
+    def _apply_common_pragmas(self, conn: sqlite3.Connection, is_writer: bool) -> None:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {self.config.busy_timeout_ms}")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        if is_writer:
+            mode_row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            if mode_row is None or str(mode_row[0]).lower() != "wal":
+                raise RuntimeError(f"Konnte WAL-Modus nicht aktivieren, erhalten: {mode_row}")
+            conn.execute(f"PRAGMA wal_autocheckpoint = {self.config.wal_autocheckpoint}")
+        else:
+            conn.execute("PRAGMA query_only = ON")
+
+    def _open_writer_connection(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=self.config.busy_timeout_ms / 1000.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._apply_common_pragmas(conn, is_writer=True)
+        return conn
+
+    def _open_reader_connection(self) -> sqlite3.Connection:
+        ro_uri = f"{self.db_path.as_uri()}?mode=ro"
+        conn = sqlite3.connect(
+            ro_uri,
+            uri=True,
+            timeout=self.config.busy_timeout_ms / 1000.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._apply_common_pragmas(conn, is_writer=False)
+        return conn
+
+    def _warm_reader_pool(self) -> None:
+        while not self._reader_pool.full():
+            self._reader_pool.put(self._open_reader_connection())
+
+    @contextmanager
+    def read_connection(self, consistent_snapshot: bool = True) -> Iterator[sqlite3.Connection]:
+        if self._closed or self._writer_conn is None:
+            raise RuntimeError("SQLiteWALManager ist nicht initialisiert oder bereits geschlossen.")
+        try:
+            conn = self._reader_pool.get_nowait()
+        except queue.Empty:
+            conn = self._open_reader_connection()
+
+        started_tx = False
+        try:
+            if consistent_snapshot:
+                conn.execute("BEGIN DEFERRED")
+                started_tx = True
+            yield conn
+        finally:
+            if started_tx and conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            if self._closed:
+                conn.close()
+            else:
+                try:
+                    self._reader_pool.put_nowait(conn)
+                except queue.Full:
+                    conn.close()
+
+    @contextmanager
+    def write_transaction(self) -> Iterator[WriteTransactionContext]:
+        with self._write_lock:
+            if self._closed or self._writer_conn is None:
+                raise RuntimeError("SQLiteWALManager ist nicht initialisiert oder bereits geschlossen.")
+            conn = self._writer_conn
+            conn.execute("BEGIN IMMEDIATE")
+            tx = WriteTransactionContext(conn)
+            try:
+                yield tx
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                tx._discard_callbacks()
+                raise
+            tx._run_post_commit()
+
+    def wal_checkpoint(self, mode: str = "TRUNCATE") -> tuple[int, int, int]:
+        allowed = {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}
+        mode_upper = mode.upper()
+        if mode_upper not in allowed:
+            raise ValueError(f"Ungültiger Checkpoint-Modus: {mode!r}")
+        with self._write_lock:
+            if self._closed or self._writer_conn is None:
+                raise RuntimeError("SQLiteWALManager ist nicht initialisiert oder bereits geschlossen.")
+            row = self._writer_conn.execute(f"PRAGMA wal_checkpoint({mode_upper})").fetchone()
+            assert row is not None
+            return int(row[0]), int(row[1]), int(row[2])
+
+    @staticmethod
+    def append_audit_log(
+        conn: sqlite3.Connection,
+        agent_id: str,
+        operation: AuditOperation | str,
+        target_id: str | None,
+        details: dict[str, Any],
+        timestamp: int | None = None,
+    ) -> int:
+        op_str = operation.value if isinstance(operation, AuditOperation) else str(operation)
+        ts = int(time.time()) if timestamp is None else timestamp
+        cur = conn.execute(
+            """
+            INSERT INTO audit_log (timestamp, agent_id, operation, target_id, details_json)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (ts, agent_id, op_str, target_id, canonical_json(details)),
+        )
+        return int(cur.lastrowid)
+
+    def close(self) -> None:
+        with self._write_lock:
+            if self._closed:
+                return
+            self._closed = True
+            while True:
+                try:
+                    reader = self._reader_pool.get_nowait()
+                except queue.Empty:
+                    break
+                reader.close()
+            if self._writer_conn is not None:
+                self._writer_conn.close()
+                self._writer_conn = None
+''',
+    "synapse_cls/core/sdr.py": r'''
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import re
+import struct
+import unicodedata
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol, runtime_checkable
+
+import numpy as np
+
+from synapse_cls.config import SynapseConfig
+from synapse_cls.models import ContextMetadata, SDREncodingResult, SemanticTriple
+
+_KV_TOKEN_RE = re.compile(r"\b([a-zA-Z0-9_\-\.]{1,32}:[a-zA-Z0-9_\-\./:@]{1,64})\b")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_WORD_RE = re.compile(r"[a-z0-9äöüß_]+", re.IGNORECASE)
+
+
+def _blake2b_u64(token: str, personalization: bytes = b"SYNAPSE1") -> int:
+    digest = hashlib.blake2b(
+        token.encode("utf-8"),
+        digest_size=8,
+        person=personalization,
+    ).digest()
+    return struct.unpack("<Q", digest)[0]
+
+
+def pack_bits(active_bits: Sequence[int] | np.ndarray, total_bits: int = 8192) -> bytes:
+    if total_bits % 8 != 0:
+        raise ValueError("total_bits muss durch 8 teilbar sein.")
+    arr = np.zeros(total_bits, dtype=np.uint8)
+    if len(active_bits) > 0:
+        idx = np.asarray(active_bits, dtype=np.int64)
+        if np.any((idx < 0) | (idx >= total_bits)):
+            raise ValueError(f"Bit-Indizes müssen im Bereich [0, {total_bits - 1}] liegen.")
+        arr[idx] = 1
+    return np.packbits(arr, bitorder="big").tobytes()
+
+
+def unpack_bits(sdr_blob: bytes, total_bits: int = 8192) -> np.ndarray:
+    expected_bytes = total_bits // 8
+    if len(sdr_blob) != expected_bytes:
+        raise ValueError(f"Erwartet {expected_bytes} Bytes, erhalten: {len(sdr_blob)}")
+    packed = np.frombuffer(sdr_blob, dtype=np.uint8)
+    unpacked = np.unpackbits(packed, bitorder="big")
+    return np.flatnonzero(unpacked).astype(np.uint16)
+
+
+@runtime_checkable
+class FeatureVectorizer(Protocol):
+    @property
+    def dimension(self) -> int: ...
+
+    def vectorize(self, text: str) -> np.ndarray: ...
+
+
+class SignedNGramFeatureVectorizer:
+    """Deterministischer, lokal laufender Feature-Hasher über Wörter, Bi-Gramme und Char-N-Gramme."""
+
+    def __init__(self, dimension: int = 1024, ngram_min: int = 3, ngram_max: int = 5) -> None:
+        if dimension <= 0:
+            raise ValueError("dimension muss positiv sein.")
+        if ngram_min > ngram_max:
+            raise ValueError("ngram_min darf nicht größer als ngram_max sein.")
+        self._dim = dimension
+        self._ngram_min = ngram_min
+        self._ngram_max = ngram_max
+
+    @property
+    def dimension(self) -> int:
+        return self._dim
+
+    @staticmethod
+    def _normalize_text(text: str) -> str:
+        normalized = unicodedata.normalize("NFKC", text).lower()
+        return " ".join(normalized.split())
+
+    def vectorize(self, text: str) -> np.ndarray:
+        norm_text = self._normalize_text(text)
+        vec = np.zeros(self._dim, dtype=np.float32)
+        if not norm_text:
+            return vec
+
+        words = _WORD_RE.findall(norm_text)
+        if not words:
+            words = norm_text.split()
+
+        features: list[tuple[str, float]] = []
+        for w in words:
+            features.append((f"w:{w}", 2.0))
+        for i in range(len(words) - 1):
+            features.append((f"b:{words[i]}_{words[i + 1]}", 1.5))
+        for w in words:
+            padded = f"<{w}>"
+            w_len = len(padded)
+            for n in range(self._ngram_min, self._ngram_max + 1):
+                if w_len < n:
+                    continue
+                for start in range(w_len - n + 1):
+                    features.append((f"c{n}:{padded[start : start + n]}", 0.75))
+
+        if not features:
+            return vec
+
+        buf = [0.0] * self._dim
+        dim = self._dim
+        for feat, weight in features:
+            h = _blake2b_u64(feat, personalization=b"SYN_FEAT")
+            idx = h % dim
+            sign = 1.0 if ((h >> 32) & 1) == 0 else -1.0
+            buf[idx] += sign * weight
+
+        vec = np.asarray(buf, dtype=np.float32)
+        l2 = float(np.linalg.norm(vec))
+        if l2 > 0.0:
+            vec /= l2
+        return vec
+
+
+class FlyHash:
+    """Spärliche zufällige Expansion-Projektion mit Zentrierung und Top-k-WTA."""
+
+    def __init__(
+        self,
+        input_dim: int,
+        output_dim: int,
+        k: int,
+        density: float = 0.10,
+        seed: int = 0x51A95E01,
+        bit_offset: int = 3072,
+    ) -> None:
+        self.input_dim = input_dim
+        self.output_dim = output_dim
+        self.k = min(k, output_dim)
+        self.bit_offset = bit_offset
+        self.fan_in = max(1, min(input_dim, int(round(input_dim * density))))
+
+        rng = np.random.Generator(np.random.PCG64(seed))
+        noise = rng.random((output_dim, input_dim), dtype=np.float32)
+        self._conn_indices = np.argpartition(noise, self.fan_in, axis=1)[:, : self.fan_in].astype(np.uint16)
+
+    def project(self, x: np.ndarray) -> np.ndarray:
+        if x.shape != (self.input_dim,):
+            raise ValueError(f"Erwartet Eingabevektor der Form ({self.input_dim},), erhalten: {x.shape}")
+        if not np.any(x):
+            return np.empty(0, dtype=np.uint16)
+
+        x_centered = x.astype(np.float32, copy=False) - float(np.mean(x))
+        y = x_centered[self._conn_indices].sum(axis=1, dtype=np.float32)
+
+        top_local = np.argpartition(y, -self.k)[-self.k :]
+        ordered = sorted(
+            (int(idx) for idx in top_local),
+            key=lambda idx: (-float(y[idx]), idx),
+        )[: self.k]
+        selected = np.asarray(ordered, dtype=np.uint16) + np.uint16(self.bit_offset)
+        selected.sort()
+        return selected
+
+
+class SDREncoder:
+    """Kanonischer 8.192-Bit-SDR-Encoder mit strikt getrennten Subraum-Budgets."""
+
+    def __init__(
+        self,
+        config: SynapseConfig | None = None,
+        vectorizer: FeatureVectorizer | None = None,
+    ) -> None:
+        self.config = config or SynapseConfig()
+        self.vectorizer: FeatureVectorizer = vectorizer or SignedNGramFeatureVectorizer(
+            dimension=self.config.feature_dim,
+            ngram_min=self.config.ngram_min,
+            ngram_max=self.config.ngram_max,
+        )
+        if self.vectorizer.dimension != self.config.feature_dim:
+            raise ValueError("Vectorizer-Dimension stimmt nicht mit config.feature_dim überein.")
+        self.fly_hash = FlyHash(
+            input_dim=self.config.feature_dim,
+            output_dim=self.config.semantic_size,
+            k=self.config.semantic_k,
+            density=self.config.fly_projection_density,
+            seed=self.config.fly_seed,
+            bit_offset=self.config.semantic_start,
+        )
+
+    @staticmethod
+    def _normalize_token(token: str) -> str:
+        return " ".join(unicodedata.normalize("NFKC", token).strip().lower().split())
+
+    def _extract_symbol_tokens(
+        self,
+        text: str | None,
+        symbols: Sequence[str] | Mapping[str, Any] | None,
+        triples: Sequence[SemanticTriple] | None,
+    ) -> list[str]:
+        seen: set[str] = set()
+        tokens: list[str] = []
+
+        def add_tok(raw: str) -> None:
+            norm = self._normalize_token(raw)
+            if norm and norm not in seen:
+                seen.add(norm)
+                tokens.append(norm)
+
+        if symbols is not None:
+            if isinstance(symbols, Mapping):
+                for k, v in symbols.items():
+                    add_tok(f"{k}:{v}")
+            else:
+                for item in symbols:
+                    add_tok(str(item))
+
+        if triples:
+            for tr in triples:
+                subj = self._normalize_token(tr.subject)
+                pred = self._normalize_token(tr.predicate)
+                obj = self._normalize_token(tr.object)
+                if subj and pred and obj:
+                    add_tok(f"{subj}|{pred}|{obj}")
+                    add_tok(f"{pred}:{obj}")
+                    add_tok(f"subj:{subj}")
+
+        if text:
+            for match in _KV_TOKEN_RE.findall(text):
+                add_tok(match)
+            for ip in _IPV4_RE.findall(text):
+                add_tok(f"ip:{ip}")
+
+        return tokens
+
+    def _encode_sparse_hashed_subspace(
+        self,
+        tokens: Sequence[str],
+        offset: int,
+        size: int,
+        budget_k: int,
+        slots_per_token: int,
+        personalization: bytes,
+    ) -> np.ndarray:
+        if not tokens:
+            return np.empty(0, dtype=np.uint16)
+
+        scores: dict[int, float] = {}
+        for tok in tokens:
+            for slot_rank in range(slots_per_token):
+                h = _blake2b_u64(f"{tok}#{slot_rank}", personalization=personalization)
+                local_bit = int(h % size)
+                tie = ((h >> 40) & 0xFFFF) * 1e-9
+                slot_score = (1.0 - 0.1 * slot_rank) + tie
+                prev = scores.get(local_bit, 0.0)
+                if slot_score > prev:
+                    scores[local_bit] = slot_score
+
+        if len(scores) <= budget_k:
+            chosen = sorted(offset + bit for bit in scores.keys())
+        else:
+            ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:budget_k]
+            chosen = sorted(offset + bit for bit, _ in ranked)
+        return np.asarray(chosen, dtype=np.uint16)
+
+    def encode_symbols(
+        self,
+        text: str | None = None,
+        symbols: Sequence[str] | Mapping[str, Any] | None = None,
+        triples: Sequence[SemanticTriple] | None = None,
+    ) -> np.ndarray:
+        tokens = self._extract_symbol_tokens(text=text, symbols=symbols, triples=triples)
+        return self._encode_sparse_hashed_subspace(
+            tokens=tokens,
+            offset=self.config.symbol_start,
+            size=self.config.symbol_size,
+            budget_k=self.config.symbol_k,
+            slots_per_token=self.config.symbol_slots_per_token,
+            personalization=b"SYN_SYM1",
+        )
+
+    def encode_semantic(self, text: str | None) -> np.ndarray:
+        if not text or not text.strip():
+            return np.empty(0, dtype=np.uint16)
+        feature_vec = self.vectorizer.vectorize(text)
+        return self.fly_hash.project(feature_vec)
+
+    def _extract_context_tokens(self, context: ContextMetadata | None) -> list[str]:
+        if context is None:
+            return []
+        tokens: list[str] = []
+
+        if context.timestamp is not None:
+            ts_dt = dt.datetime.fromtimestamp(context.timestamp, tz=dt.timezone.utc)
+            iso_year, iso_week, iso_weekday = ts_dt.isocalendar()
+            tokens.append(f"ts_day:{ts_dt.strftime('%Y-%m-%d')}")
+            tokens.append(f"ts_week:{iso_year}-W{iso_week:02d}")
+            tokens.append(f"ts_dow:{iso_weekday}")
+            tokens.append(f"ts_hour:{ts_dt.hour:02d}")
+
+        if context.location:
+            loc_norm = self._normalize_token(context.location)
+            if loc_norm:
+                parts = [p for p in loc_norm.split("/") if p]
+                for i in range(1, len(parts) + 1):
+                    tokens.append(f"loc:{'/'.join(parts[:i])}")
+
+        if context.agent_id:
+            agent_norm = self._normalize_token(context.agent_id)
+            if agent_norm:
+                tokens.append(f"agent:{agent_norm}")
+
+        if context.session_id:
+            sess_norm = self._normalize_token(context.session_id)
+            if sess_norm:
+                tokens.append(f"session:{sess_norm}")
+
+        for k in sorted(context.extra.keys()):
+            v = context.extra[k]
+            if v is not None:
+                tokens.append(f"ctx_{self._normalize_token(str(k))}:{self._normalize_token(str(v))}")
+
+        return tokens
+
+    def encode_context(self, context: ContextMetadata | None) -> np.ndarray:
+        tokens = self._extract_context_tokens(context)
+        return self._encode_sparse_hashed_subspace(
+            tokens=tokens,
+            offset=self.config.context_start,
+            size=self.config.context_size,
+            budget_k=self.config.context_k,
+            slots_per_token=self.config.context_slots_per_token,
+            personalization=b"SYN_CTX1",
+        )
+
+    def encode(
+        self,
+        text: str | None = None,
+        symbols: Sequence[str] | Mapping[str, Any] | None = None,
+        triples: Sequence[SemanticTriple] | None = None,
+        context: ContextMetadata | None = None,
+    ) -> SDREncodingResult:
+        sym_bits = self.encode_symbols(text=text, symbols=symbols, triples=triples)
+        sem_bits = self.encode_semantic(text=text)
+        ctx_bits = self.encode_context(context=context)
+
+        if sym_bits.size or sem_bits.size or ctx_bits.size:
+            all_bits = np.concatenate([sym_bits, sem_bits, ctx_bits]).astype(np.uint16, copy=False)
+            all_bits.sort()
+        else:
+            all_bits = np.empty(0, dtype=np.uint16)
+
+        sdr_blob = pack_bits(all_bits, total_bits=self.config.total_bits)
+        return SDREncodingResult(
+            sdr_blob=sdr_blob,
+            active_bits=tuple(int(b) for b in all_bits),
+            symbol_bits=tuple(int(b) for b in sym_bits),
+            semantic_bits=tuple(int(b) for b in sem_bits),
+            context_bits=tuple(int(b) for b in ctx_bits),
+        )
+''',
+    "synapse_cls/core/index.py": r'''
+from __future__ import annotations
+
+import threading
+from collections.abc import Iterable, Sequence
+
+import numpy as np
+
+from synapse_cls.config import SynapseConfig
+from synapse_cls.models import IndexCandidate, RecordType
+
+
+class _SortedInt32Bucket:
+    """Kontinuierlich allokiertes, sortiertes int32-Array mit geometrischem Wachstum."""
+
+    __slots__ = ("_buf", "_size")
+
+    def __init__(self, initial_capacity: int = 8) -> None:
+        self._buf = np.empty(initial_capacity, dtype=np.int32)
+        self._size = 0
+
+    def __len__(self) -> int:
+        return self._size
+
+    def view(self) -> np.ndarray:
+        return self._buf[: self._size]
+
+    def set_sorted(self, sorted_values: np.ndarray) -> None:
+        n = int(sorted_values.size)
+        if n > self._buf.size:
+            cap = max(8, 1 << (n - 1).bit_length())
+            self._buf = np.empty(cap, dtype=np.int32)
+        if n > 0:
+            self._buf[:n] = sorted_values
+        self._size = n
+
+    def insert(self, slot_id: int) -> None:
+        v = self._buf[: self._size]
+        pos = int(np.searchsorted(v, slot_id))
+        if pos < self._size and int(self._buf[pos]) == slot_id:
+            return
+        if self._size == self._buf.size:
+            new_buf = np.empty(self._buf.size * 2, dtype=np.int32)
+            new_buf[: self._size] = self._buf
+            self._buf = new_buf
+        if pos < self._size:
+            self._buf[pos + 1 : self._size + 1] = self._buf[pos : self._size]
+        self._buf[pos] = slot_id
+        self._size += 1
+
+    def remove(self, slot_id: int) -> None:
+        if self._size == 0:
+            return
+        v = self._buf[: self._size]
+        pos = int(np.searchsorted(v, slot_id))
+        if pos >= self._size or int(self._buf[pos]) != slot_id:
+            return
+        if pos + 1 < self._size:
+            self._buf[pos : self._size - 1] = self._buf[pos + 1 : self._size]
+        self._size -= 1
+
+    def clear(self) -> None:
+        self._size = 0
+
+
+class InvertedSDRIndex:
+    """Invertierter 8.192-Bit-Index (bit_to_ids[0..8191]) für Sub-2-ms-Kandidatensuche."""
+
+    _TYPE_FREE = 0
+    _TYPE_EPISODIC = 1
+    _TYPE_SEMANTIC = 2
+
+    def __init__(self, config: SynapseConfig | None = None) -> None:
+        self.config = config or SynapseConfig()
+        self._lock = threading.RLock()
+        self._buckets: list[_SortedInt32Bucket] = [
+            _SortedInt32Bucket() for _ in range(self.config.total_bits)
+        ]
+
+        self._key_to_slot: dict[tuple[RecordType, str], int] = {}
+        self._slot_to_key: list[tuple[RecordType, str] | None] = []
+        self._slot_bits: list[np.ndarray | None] = []
+        self._slot_type_codes = np.empty(1024, dtype=np.uint8)
+        self._free_slots: list[int] = []
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._key_to_slot)
+
+    def _type_to_code(self, record_type: RecordType) -> int:
+        return self._TYPE_EPISODIC if record_type is RecordType.EPISODIC else self._TYPE_SEMANTIC
+
+    def _ensure_slot_capacity(self, needed_slots: int) -> None:
+        cap = int(self._slot_type_codes.size)
+        if needed_slots <= cap:
+            return
+        new_cap = max(cap * 2, 1 << (needed_slots - 1).bit_length())
+        new_arr = np.empty(new_cap, dtype=np.uint8)
+        new_arr[:cap] = self._slot_type_codes
+        self._slot_type_codes = new_arr
+
+    def _normalize_bits(self, active_bits: Sequence[int] | np.ndarray) -> np.ndarray:
+        if len(active_bits) == 0:
+            return np.empty(0, dtype=np.uint16)
+        arr = np.unique(np.asarray(active_bits, dtype=np.int64))
+        if np.any((arr < 0) | (arr >= self.config.total_bits)):
+            raise ValueError(f"Bit-Indizes müssen in [0, {self.config.total_bits - 1}] liegen.")
+        return arr.astype(np.uint16, copy=False)
+
+    def get_active_bits(self, record_type: RecordType, record_id: str) -> tuple[int, ...] | None:
+        key = (record_type, record_id)
+        with self._lock:
+            slot = self._key_to_slot.get(key)
+            if slot is None:
+                return None
+            bits = self._slot_bits[slot]
+            if bits is None:
+                return None
+            return tuple(int(b) for b in bits)
+
+    def add(
+        self,
+        record_type: RecordType,
+        record_id: str,
+        active_bits: Sequence[int] | np.ndarray,
+    ) -> None:
+        bits = self._normalize_bits(active_bits)
+        key = (record_type, record_id)
+        with self._lock:
+            existing_slot = self._key_to_slot.get(key)
+            if existing_slot is not None:
+                old_bits = self._slot_bits[existing_slot]
+                if old_bits is not None:
+                    for b in old_bits:
+                        self._buckets[int(b)].remove(existing_slot)
+                for b in bits:
+                    self._buckets[int(b)].insert(existing_slot)
+                self._slot_bits[existing_slot] = bits
+                return
+
+            if self._free_slots:
+                slot = self._free_slots.pop()
+                self._slot_to_key[slot] = key
+                self._slot_bits[slot] = bits
+            else:
+                slot = len(self._slot_to_key)
+                self._ensure_slot_capacity(slot + 1)
+                self._slot_to_key.append(key)
+                self._slot_bits.append(bits)
+
+            self._slot_type_codes[slot] = self._type_to_code(record_type)
+            self._key_to_slot[key] = slot
+            for b in bits:
+                self._buckets[int(b)].insert(slot)
+
+    def remove(self, record_type: RecordType, record_id: str) -> bool:
+        key = (record_type, record_id)
+        with self._lock:
+            slot = self._key_to_slot.pop(key, None)
+            if slot is None:
+                return False
+            old_bits = self._slot_bits[slot]
+            if old_bits is not None:
+                for b in old_bits:
+                    self._buckets[int(b)].remove(slot)
+            self._slot_to_key[slot] = None
+            self._slot_bits[slot] = None
+            self._slot_type_codes[slot] = self._TYPE_FREE
+            self._free_slots.append(slot)
+            return True
+
+    def bulk_load(
+        self,
+        entries: Iterable[tuple[RecordType, str, Sequence[int] | np.ndarray]],
+        replace: bool = True,
+    ) -> int:
+        normalized: list[tuple[RecordType, str, np.ndarray]] = [
+            (rtype, rid, self._normalize_bits(bits)) for rtype, rid, bits in entries
+        ]
+
+        with self._lock:
+            if replace:
+                for bucket in self._buckets:
+                    bucket.clear()
+                self._key_to_slot.clear()
+                self._slot_to_key.clear()
+                self._slot_bits.clear()
+                self._free_slots.clear()
+
+            if not normalized:
+                return 0
+
+            if not replace and self._key_to_slot:
+                for rtype, rid, bits in normalized:
+                    self.add(rtype, rid, bits)
+                return len(normalized)
+
+            n = len(normalized)
+            self._ensure_slot_capacity(n)
+
+            slot_ids_parts: list[np.ndarray] = []
+            bit_parts: list[np.ndarray] = []
+
+            for slot, (rtype, rid, bits) in enumerate(normalized):
+                key = (rtype, rid)
+                if key in self._key_to_slot:
+                    raise ValueError(f"Doppelter Schlüssel in bulk_load: {key}")
+                self._key_to_slot[key] = slot
+                self._slot_to_key.append(key)
+                self._slot_bits.append(bits)
+                self._slot_type_codes[slot] = self._type_to_code(rtype)
+                if bits.size > 0:
+                    bit_parts.append(bits.astype(np.int32, copy=False))
+                    slot_ids_parts.append(np.full(bits.size, slot, dtype=np.int32))
+
+            if bit_parts:
+                all_bits = np.concatenate(bit_parts)
+                all_slots = np.concatenate(slot_ids_parts)
+                order = np.lexsort((all_slots, all_bits))
+                sorted_bits = all_bits[order]
+                sorted_slots = all_slots[order]
+
+                unique_bits, split_starts = np.unique(sorted_bits, return_index=True)
+                split_ends = np.empty_like(split_starts)
+                split_ends[:-1] = split_starts[1:]
+                split_ends[-1] = sorted_bits.size
+
+                for idx, b_val in enumerate(unique_bits):
+                    s = int(split_starts[idx])
+                    e = int(split_ends[idx])
+                    self._buckets[int(b_val)].set_sorted(sorted_slots[s:e])
+
+            return n
+
+    def get_bucket(self, bit_index: int) -> tuple[tuple[RecordType, str], ...]:
+        if bit_index < 0 or bit_index >= self.config.total_bits:
+            raise ValueError(f"Ungültiger Bit-Index: {bit_index}")
+        with self._lock:
+            slots = self._buckets[bit_index].view()
+            result: list[tuple[RecordType, str]] = []
+            for s in slots:
+                key = self._slot_to_key[int(s)]
+                if key is not None:
+                    result.append(key)
+            return tuple(result)
+
+    def query(
+        self,
+        query_bits: Sequence[int] | np.ndarray,
+        top_k: int | None = None,
+        min_overlap: int | None = None,
+        record_type: RecordType | None = None,
+    ) -> list[IndexCandidate]:
+        k = self.config.default_top_k if top_k is None else top_k
+        threshold = self.config.min_candidate_overlap if min_overlap is None else min_overlap
+        if k < 1:
+            raise ValueError("top_k muss >= 1 sein.")
+        if threshold < 1:
+            raise ValueError("min_overlap muss >= 1 sein.")
+        if len(query_bits) == 0:
+            return []
+
+        q_arr = np.unique(np.asarray(query_bits, dtype=np.int64))
+        if np.any((q_arr < 0) | (q_arr >= self.config.total_bits)):
+            raise ValueError(f"Query-Bits müssen in [0, {self.config.total_bits - 1}] liegen.")
+
+        sem_start = self.config.semantic_start
+        ctx_start = self.config.context_start
+
+        with self._lock:
+            n_slots = len(self._slot_to_key)
+            if n_slots == 0 or not self._key_to_slot:
+                return []
+
+            sym_views: list[np.ndarray] = []
+            sem_views: list[np.ndarray] = []
+            ctx_views: list[np.ndarray] = []
+
+            buckets = self._buckets
+            for b_np in q_arr:
+                b = int(b_np)
+                bucket = buckets[b]
+                if len(bucket) == 0:
+                    continue
+                v = bucket.view()
+                if b < sem_start:
+                    sym_views.append(v)
+                elif b < ctx_start:
+                    sem_views.append(v)
+                else:
+                    ctx_views.append(v)
+
+            if not (sym_views or sem_views or ctx_views):
+                return []
+
+            sym_counts = (
+                np.bincount(
+                    sym_views[0] if len(sym_views) == 1 else np.concatenate(sym_views),
+                    minlength=n_slots,
+                )
+                if sym_views
+                else None
+            )
+            sem_counts = (
+                np.bincount(
+                    sem_views[0] if len(sem_views) == 1 else np.concatenate(sem_views),
+                    minlength=n_slots,
+                )
+                if sem_views
+                else None
+            )
+            ctx_counts = (
+                np.bincount(
+                    ctx_views[0] if len(ctx_views) == 1 else np.concatenate(ctx_views),
+                    minlength=n_slots,
+                )
+                if ctx_views
+                else None
+            )
+
+            raw_overlap: np.ndarray | None = None
+            for part in (sym_counts, sem_counts, ctx_counts):
+                if part is not None:
+                    raw_overlap = part if raw_overlap is None else (raw_overlap + part)
+            assert raw_overlap is not None
+
+            if record_type is None:
+                cand_mask = raw_overlap >= threshold
+            else:
+                target_code = self._type_to_code(record_type)
+                cand_mask = (raw_overlap >= threshold) & (
+                    self._slot_type_codes[:n_slots] == target_code
+                )
+
+            cand_slots = np.flatnonzero(cand_mask)
+            if cand_slots.size == 0:
+                return []
+
+            sym_cand = sym_counts[cand_slots] if sym_counts is not None else 0
+            sem_cand = sem_counts[cand_slots] if sem_counts is not None else 0
+            ctx_cand = ctx_counts[cand_slots] if ctx_counts is not None else 0
+
+            cand_scores = (
+                self.config.symbol_weight * sym_cand
+                + self.config.semantic_weight * sem_cand
+                + self.config.context_weight * ctx_cand
+            )
+            cand_raw = raw_overlap[cand_slots]
+
+            if cand_slots.size > k:
+                kth_score = float(np.partition(cand_scores, -k)[-k])
+                above_idx = np.flatnonzero(cand_scores > kth_score)
+                needed = k - int(above_idx.size)
+                if needed > 0:
+                    eq_idx = np.flatnonzero(cand_scores == kth_score)
+                    eq_sorted = sorted(
+                        eq_idx.tolist(),
+                        key=lambda pos: (
+                            -int(cand_raw[pos]),
+                            self._slot_to_key[int(cand_slots[pos])][0].value,  # type: ignore[index]
+                            self._slot_to_key[int(cand_slots[pos])][1],        # type: ignore[index]
+                        ),
+                    )[:needed]
+                    selected_local = np.concatenate(
+                        [above_idx, np.asarray(eq_sorted, dtype=np.intp)]
+                    )
+                else:
+                    selected_local = above_idx
+            else:
+                selected_local = np.arange(cand_slots.size, dtype=np.intp)
+
+            final_rows: list[tuple[float, int, RecordType, str, int]] = []
+            for local_pos in selected_local:
+                slot = int(cand_slots[int(local_pos)])
+                key = self._slot_to_key[slot]
+                if key is None:
+                    continue
+                rtype, rid = key
+                final_rows.append(
+                    (
+                        float(cand_scores[int(local_pos)]),
+                        int(cand_raw[int(local_pos)]),
+                        rtype,
+                        rid,
+                        slot,
+                    )
+                )
+
+            final_rows.sort(key=lambda item: (-item[0], -item[1], item[2].value, item[3]))
+
+            return [
+                IndexCandidate(
+                    record_type=rtype,
+                    record_id=rid,
+                    score=score,
+                    raw_overlap=raw_ov,
+                    symbol_overlap=int(sym_counts[slot]) if sym_counts is not None else 0,
+                    semantic_overlap=int(sem_counts[slot]) if sem_counts is not None else 0,
+                    context_overlap=int(ctx_counts[slot]) if ctx_counts is not None else 0,
+                )
+                for score, raw_ov, rtype, rid, slot in final_rows
+            ]
+''',
+}
+
+
+def main() -> None:
+    for rel_path, content in FILES.items():
+        target = BASE_DIR / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content.lstrip("\n"), encoding="utf-8")
+        print(f"Geschrieben: {target}")
+
+
+if __name__ == "__main__":
+    main()

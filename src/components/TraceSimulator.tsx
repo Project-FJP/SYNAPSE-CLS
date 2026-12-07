@@ -16,10 +16,11 @@ interface TraceSimulatorProps {
     sourceTrustTier: number;
     trustedInternal: boolean;
   }) => { traceId: string | null; tripleCount: number };
+  onQueryPolicy?: (tokens: string[]) => Promise<ProceduralPolicy | null>;
   onNotify: (msg: string) => void;
 }
 
-export function TraceSimulator({ state, onEncodeFreeText, onNotify }: TraceSimulatorProps) {
+export function TraceSimulator({ state, onEncodeFreeText, onQueryPolicy, onNotify }: TraceSimulatorProps) {
   const [scenarioKey, setScenarioKey] = useState<ScenarioKey>('parking');
   const scenario = SIMULATION_SCENARIOS[scenarioKey];
 
@@ -88,13 +89,21 @@ export function TraceSimulator({ state, onEncodeFreeText, onNotify }: TraceSimul
     }
   }
 
-  function handleQueryPolicy() {
+  async function handleQueryPolicy() {
     let tokens = scenario.modalityTokens;
     try {
       const parsed = JSON.parse(modalityTokens);
       if (Array.isArray(parsed)) tokens = parsed.map(String);
     } catch {
       // fallback
+    }
+    if (onQueryPolicy) {
+      const livePol = await onQueryPolicy(tokens);
+      if (livePol) {
+        setMatchedPolicy(livePol);
+        onNotify(`Live policy ${livePol.policyId} selected`);
+        return;
+      }
     }
     const selected = selectMatchingPolicy(state, tokens);
     setMatchedPolicy(selected);

@@ -2,10 +2,13 @@ export interface BackendConnectionStatus {
   mode: 'local' | 'connected' | 'error';
   apiBase: string;
   latencyMs: number | null;
+  semanticBackend?: string;
   errorMessage?: string;
 }
 
-export async function probeBackendHealth(apiBase: string): Promise<{ ok: boolean; latencyMs: number }> {
+export async function probeBackendHealth(
+  apiBase: string
+): Promise<{ ok: boolean; latencyMs: number; semanticBackend?: string }> {
   const cleanBase = apiBase.replace(/\/+$/, '');
   const t0 = performance.now();
   const res = await fetch(`${cleanBase}/health`, {
@@ -14,8 +17,9 @@ export async function probeBackendHealth(apiBase: string): Promise<{ ok: boolean
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
+  const data = (await res.json().catch(() => ({}))) as { semantic_backend?: string };
   const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-  return { ok: true, latencyMs };
+  return { ok: true, latencyMs, semanticBackend: data.semantic_backend };
 }
 
 export async function postBackendJson<T = Record<string, unknown>>(

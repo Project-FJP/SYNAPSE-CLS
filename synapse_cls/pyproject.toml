@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "synapse-cls"
+version = "0.1.0"
+description = "Two-tier cognitive hybrid memory system (RAM compute kernel + SQLite WAL persistence)"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26,<3.0",
+    "pydantic>=2.6,<3.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+api = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+]
+mcp = [
+    "mcp>=1.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["synapse_cls*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

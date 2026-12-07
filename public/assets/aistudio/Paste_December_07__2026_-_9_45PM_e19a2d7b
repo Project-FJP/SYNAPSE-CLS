@@ -1,0 +1,2113 @@
+#!/usr/bin/env python3
+"""SYNAPSE-CLS ZIP-Generator – Teil 2 von 3 (Core-Module, API/MCP-Adapter & Tests Teil 1)."""
+from pathlib import Path
+
+BASE_DIR = Path("synapse_cls")
+
+FILES: dict[str, str] = {
+    "synapse_cls/core/working_memory.py": r'''
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from synapse_cls.config import SynapseConfig
+from synapse_cls.models import SemanticTriple, TrustBucket
+
+
+@dataclass(slots=True)
+class WorkingMemorySlot:
+    episode_id: str
+    active_bits: tuple[int, ...]
+    triples: tuple[SemanticTriple, ...]
+    trust_bucket: TrustBucket
+    agent_id: str
+    session_id: str | None
+    created_at: float
+    last_accessed_at: float
+    access_count: int = 1
+    base_activation: float = 1.0
+    is_labilized: bool = False
+
+
+class WorkingMemoryBuffer:
+    """Kapazitätsbegrenzter Kurzzeit-Kontext mit TTL-Decay und Labilisierungs-Status."""
+
+    def __init__(
+        self,
+        config: SynapseConfig | None = None,
+        time_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self.config = config or SynapseConfig()
+        self._time_fn = time_fn or time.time
+        self._lock = threading.RLock()
+        self._slots: dict[str, WorkingMemorySlot] = {}
+
+    def __len__(self) -> int:
+        with self._lock:
+            self._purge_expired_locked(self._time_fn())
+            return len(self._slots)
+
+    def _effective_activation(self, slot: WorkingMemorySlot, now: float) -> float:
+        ttl = float(self.config.working_memory_ttl_seconds)
+        age = max(0.0, now - slot.last_accessed_at)
+        if age >= ttl:
+            return 0.0
+        decay = 1.0 - (age / ttl)
+        recency_boost = 1.0 + 0.1 * min(slot.access_count, 10)
+        return slot.base_activation * decay * recency_boost
+
+    def _purge_expired_locked(self, now: float) -> int:
+        ttl = float(self.config.working_memory_ttl_seconds)
+        expired_ids = [
+            ep_id for ep_id, slot in self._slots.items() if (now - slot.last_accessed_at) >= ttl
+        ]
+        for ep_id in expired_ids:
+            del self._slots[ep_id]
+        return len(expired_ids)
+
+    def _evict_lowest_locked(self, now: float) -> None:
+        if not self._slots:
+            return
+        victim_id = min(
+            self._slots.keys(),
+            key=lambda ep_id: (
+                1 if self._slots[ep_id].is_labilized else 0,
+                self._effective_activation(self._slots[ep_id], now),
+                self._slots[ep_id].last_accessed_at,
+                ep_id,
+            ),
+        )
+        del self._slots[victim_id]
+
+    def put(
+        self,
+        episode_id: str,
+        active_bits: tuple[int, ...],
+        triples: tuple[SemanticTriple, ...],
+        trust_bucket: TrustBucket,
+        agent_id: str,
+        session_id: str | None = None,
+        base_activation: float = 1.0,
+        is_labilized: bool = False,
+    ) -> WorkingMemorySlot:
+        now = self._time_fn()
+        with self._lock:
+            self._purge_expired_locked(now)
+            existing = self._slots.get(episode_id)
+            if existing is not None:
+                existing.active_bits = active_bits
+                existing.triples = triples
+                existing.trust_bucket = trust_bucket
+                existing.agent_id = agent_id
+                existing.session_id = session_id
+                existing.last_accessed_at = now
+                existing.access_count += 1
+                existing.base_activation = max(existing.base_activation, base_activation)
+                existing.is_labilized = is_labilized
+                return existing
+
+            while len(self._slots) >= self.config.working_memory_capacity:
+                self._evict_lowest_locked(now)
+
+            slot = WorkingMemorySlot(
+                episode_id=episode_id,
+                active_bits=active_bits,
+                triples=triples,
+                trust_bucket=trust_bucket,
+                agent_id=agent_id,
+                session_id=session_id,
+                created_at=now,
+                last_accessed_at=now,
+                access_count=1,
+                base_activation=base_activation,
+                is_labilized=is_labilized,
+            )
+            self._slots[episode_id] = slot
+            return slot
+
+    def get(self, episode_id: str, touch: bool = True) -> WorkingMemorySlot | None:
+        now = self._time_fn()
+        with self._lock:
+            self._purge_expired_locked(now)
+            slot = self._slots.get(episode_id)
+            if slot is None:
+                return None
+            if touch:
+                slot.last_accessed_at = now
+                slot.access_count += 1
+            return slot
+
+    def set_labilized(self, episode_id: str, labilized: bool) -> bool:
+        now = self._time_fn()
+        with self._lock:
+            self._purge_expired_locked(now)
+            slot = self._slots.get(episode_id)
+            if slot is None:
+                return False
+            slot.is_labilized = labilized
+            slot.last_accessed_at = now
+            return True
+
+    def evict(self, episode_id: str) -> bool:
+        with self._lock:
+            return self._slots.pop(episode_id, None) is not None
+
+    def list_active(
+        self,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+    ) -> list[WorkingMemorySlot]:
+        now = self._time_fn()
+        with self._lock:
+            self._purge_expired_locked(now)
+            items = [
+                slot
+                for slot in self._slots.values()
+                if (agent_id is None or slot.agent_id == agent_id)
+                and (session_id is None or slot.session_id == session_id)
+            ]
+            items.sort(key=lambda s: -self._effective_activation(s, now))
+            return items
+
+    def get_context_bits(
+        self,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        max_slots: int = 4,
+    ) -> tuple[int, ...]:
+        active = self.list_active(agent_id=agent_id, session_id=session_id)[:max_slots]
+        merged: set[int] = set()
+        for slot in active:
+            merged.update(slot.active_bits)
+        return tuple(sorted(merged))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._slots.clear()
+''',
+    "synapse_cls/core/semantic.py": r'''
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from synapse_cls.config import SynapseConfig
+from synapse_cls.core.index import InvertedSDRIndex
+from synapse_cls.core.sdr import unpack_bits
+from synapse_cls.models import RecordType, SemanticTriple, TrustBucket
+
+
+def compute_consensus_prototype(
+    weighted_sdrs: Sequence[tuple[tuple[int, ...], float]],
+    config: SynapseConfig,
+) -> tuple[int, ...]:
+    """Berechnet einen deterministischen Subraum-normierten Prototyp-SDR aus Stütz-Episoden."""
+    if not weighted_sdrs:
+        return ()
+
+    bit_scores: dict[int, float] = {}
+    for bits, weight in weighted_sdrs:
+        w = max(0.01, float(weight))
+        for b in bits:
+            bit_scores[b] = bit_scores.get(b, 0.0) + w
+
+    sym_items: list[tuple[int, float]] = []
+    sem_items: list[tuple[int, float]] = []
+    ctx_items: list[tuple[int, float]] = []
+
+    for b, score in bit_scores.items():
+        if b < config.semantic_start:
+            sym_items.append((b, score))
+        elif b < config.context_start:
+            sem_items.append((b, score))
+        else:
+            ctx_items.append((b, score))
+
+    sym_items.sort(key=lambda kv: (-kv[1], kv[0]))
+    sem_items.sort(key=lambda kv: (-kv[1], kv[0]))
+    ctx_items.sort(key=lambda kv: (-kv[1], kv[0]))
+
+    chosen = [
+        *(b for b, _ in sym_items[: config.symbol_k]),
+        *(b for b, _ in sem_items[: config.semantic_k]),
+        *(b for b, _ in ctx_items[: config.context_k]),
+    ]
+    chosen.sort()
+    return tuple(chosen)
+
+
+@dataclass(slots=True)
+class SemanticNodeRecord:
+    node_id: str
+    label: str
+    prototype_bits: tuple[int, ...]
+    canonical_triples: tuple[SemanticTriple, ...]
+    trust_bucket: TrustBucket
+    support_count: int
+    support_episode_ids: tuple[str, ...]
+    is_protected: bool
+    retention_score: float
+    updated_at: int
+
+
+@dataclass(slots=True)
+class SemanticEdgeRecord:
+    edge_id: str
+    source_node_id: str
+    target_node_id: str
+    relation_type: str
+    weight: float
+    trust_bucket: TrustBucket
+    support_episode_ids: tuple[str, ...]
+    retention_score: float
+    is_protected: bool
+
+
+class NeocorticalSemanticMemory:
+    """In-Memory-Repräsentation des neokortikalen Konzept-Graphen & Predictive-Coding-Erwartungsbasis."""
+
+    def __init__(self, config: SynapseConfig | None = None) -> None:
+        self.config = config or SynapseConfig()
+        self._lock = threading.RLock()
+        self._nodes: dict[str, SemanticNodeRecord] = {}
+        self._edges: dict[str, SemanticEdgeRecord] = {}
+
+    def hydrate_from_db(
+        self,
+        conn: sqlite3.Connection,
+        index: InvertedSDRIndex | None = None,
+    ) -> int:
+        node_rows = conn.execute(
+            """
+            SELECT node_id, label, prototype_sdr_blob, canonical_triples,
+                   trust_bucket, support_count, support_episode_ids,
+                   is_protected, retention_score, updated_at
+            FROM semantic_nodes
+            """
+        ).fetchall()
+
+        edge_rows = conn.execute(
+            """
+            SELECT edge_id, source_node_id, target_node_id, relation_type,
+                   weight, trust_bucket, support_episode_ids, retention_score, is_protected
+            FROM semantic_edges
+            """
+        ).fetchall()
+
+        loaded_nodes: dict[str, SemanticNodeRecord] = {}
+        index_entries: list[tuple[RecordType, str, tuple[int, ...]]] = []
+
+        for row in node_rows:
+            bits = tuple(
+                int(b) for b in unpack_bits(bytes(row["prototype_sdr_blob"]), self.config.total_bits)
+            )
+            triples_raw = json.loads(row["canonical_triples"])
+            triples = tuple(SemanticTriple.model_validate(item) for item in triples_raw)
+            sup_eps = tuple(str(ep) for ep in json.loads(row["support_episode_ids"]))
+            node = SemanticNodeRecord(
+                node_id=str(row["node_id"]),
+                label=str(row["label"]),
+                prototype_bits=bits,
+                canonical_triples=triples,
+                trust_bucket=TrustBucket(row["trust_bucket"]),
+                support_count=int(row["support_count"]),
+                support_episode_ids=sup_eps,
+                is_protected=bool(row["is_protected"]),
+                retention_score=float(row["retention_score"]),
+                updated_at=int(row["updated_at"]),
+            )
+            loaded_nodes[node.node_id] = node
+            index_entries.append((RecordType.SEMANTIC, node.node_id, bits))
+
+        loaded_edges: dict[str, SemanticEdgeRecord] = {}
+        for row in edge_rows:
+            sup_eps = tuple(str(ep) for ep in json.loads(row["support_episode_ids"]))
+            edge = SemanticEdgeRecord(
+                edge_id=str(row["edge_id"]),
+                source_node_id=str(row["source_node_id"]),
+                target_node_id=str(row["target_node_id"]),
+                relation_type=str(row["relation_type"]),
+                weight=float(row["weight"]),
+                trust_bucket=TrustBucket(row["trust_bucket"]),
+                support_episode_ids=sup_eps,
+                retention_score=float(row["retention_score"]),
+                is_protected=bool(row["is_protected"]),
+            )
+            loaded_edges[edge.edge_id] = edge
+
+        with self._lock:
+            self._nodes = loaded_nodes
+            self._edges = loaded_edges
+
+        if index is not None and index_entries:
+            index.bulk_load(index_entries, replace=False)
+
+        return len(loaded_nodes)
+
+    def upsert_node(self, node: SemanticNodeRecord) -> None:
+        with self._lock:
+            self._nodes[node.node_id] = node
+
+    def remove_node(self, node_id: str) -> bool:
+        with self._lock:
+            removed = self._nodes.pop(node_id, None) is not None
+            dead_edges = [
+                eid
+                for eid, e in self._edges.items()
+                if e.source_node_id == node_id or e.target_node_id == node_id
+            ]
+            for eid in dead_edges:
+                del self._edges[eid]
+            return removed
+
+    def get_node(self, node_id: str) -> SemanticNodeRecord | None:
+        with self._lock:
+            return self._nodes.get(node_id)
+
+    def list_nodes(self) -> list[SemanticNodeRecord]:
+        with self._lock:
+            return list(self._nodes.values())
+
+    def upsert_edge(self, edge: SemanticEdgeRecord) -> None:
+        with self._lock:
+            self._edges[edge.edge_id] = edge
+
+    def remove_edge(self, edge_id: str) -> bool:
+        with self._lock:
+            return self._edges.pop(edge_id, None) is not None
+
+    def get_edge(self, edge_id: str) -> SemanticEdgeRecord | None:
+        with self._lock:
+            return self._edges.get(edge_id)
+
+    def get_edges_for_node(self, node_id: str) -> list[SemanticEdgeRecord]:
+        with self._lock:
+            return [
+                e
+                for e in self._edges.values()
+                if e.source_node_id == node_id or e.target_node_id == node_id
+            ]
+
+    def compute_prediction_error(
+        self,
+        input_bits: tuple[int, ...],
+        index: InvertedSDRIndex,
+    ) -> tuple[float, str | None]:
+        """Berechnet den Predictive-Coding-Fehler S = 1 - |B_input ∩ B_pred| / |B_input|."""
+        if not input_bits:
+            return 0.0, None
+
+        content_bits = tuple(b for b in input_bits if b < self.config.context_start)
+        probe_bits = content_bits if content_bits else input_bits
+
+        with self._lock:
+            if not self._nodes:
+                return 1.0, None
+
+            candidates = index.query(
+                probe_bits,
+                top_k=5,
+                min_overlap=1,
+                record_type=RecordType.SEMANTIC,
+            )
+            if not candidates:
+                return 1.0, None
+
+            probe_set = set(probe_bits)
+            best_salience = 1.0
+            best_node_id: str | None = None
+
+            for cand in candidates:
+                node = self._nodes.get(cand.record_id)
+                if node is None:
+                    continue
+                pred_content = {b for b in node.prototype_bits if b < self.config.context_start}
+                if not pred_content:
+                    pred_content = set(node.prototype_bits)
+                overlap_count = len(probe_set & pred_content)
+                salience = 1.0 - (overlap_count / float(len(probe_set)))
+                if salience < best_salience:
+                    best_salience = salience
+                    best_node_id = node.node_id
+
+            return max(0.0, min(1.0, best_salience)), best_node_id
+''',
+    "synapse_cls/core/hippocampus.py": r'''
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sqlite3
+import struct
+import threading
+from collections.abc import Sequence
+
+import numpy as np
+
+from synapse_cls.config import SynapseConfig
+from synapse_cls.core.storage import WriteTransactionContext
+from synapse_cls.models import SDREncodingResult, TrustBucket
+
+
+class HippocampalMemorySystem:
+    """Hippocampus-Rechenkern: Gyrus Dentatus (Pattern Separation) + CA3-Attraktor-Matrix."""
+
+    def __init__(self, config: SynapseConfig | None = None) -> None:
+        self.config = config or SynapseConfig()
+        self._lock = threading.RLock()
+
+        self._pair_state: dict[tuple[int, int], tuple[float, int]] = {}
+        self._adj: list[dict[int, float]] = [{} for _ in range(self.config.total_bits)]
+        self._row_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._dirty_rows: set[int] = set()
+        self._active_ca3_set: set[str] = set()
+
+    def active_episode_count(self) -> int:
+        with self._lock:
+            return len(self._active_ca3_set)
+
+    def ca3_pair_count(self) -> int:
+        with self._lock:
+            return len(self._pair_state)
+
+    def get_pair_state(self, bit_a: int, bit_b: int) -> tuple[float, int] | None:
+        low, high = (bit_a, bit_b) if bit_a < bit_b else (bit_b, bit_a)
+        with self._lock:
+            return self._pair_state.get((low, high))
+
+    @staticmethod
+    def _effective_weight(weight_sum: float, ref_count: int) -> float:
+        if ref_count <= 0:
+            return 0.0
+        return float(weight_sum) / math.sqrt(float(ref_count))
+
+    def hydrate_from_db(self, conn: sqlite3.Connection) -> int:
+        weight_rows = conn.execute(
+            "SELECT bit_low, bit_high, weight_sum, ref_count, effective_weight FROM ca3_weights"
+        ).fetchall()
+
+        ep_rows = conn.execute(
+            """
+            SELECT h.episode_id
+            FROM hippocampal_indices h
+            JOIN episodic_traces e ON e.episode_id = h.episode_id
+            WHERE e.status = 'ACTIVE' AND h.ca3_attractor_seed != '[]'
+            ORDER BY e.created_at ASC
+            """
+        ).fetchall()
+
+        new_pair_state: dict[tuple[int, int], tuple[float, int]] = {}
+        new_adj: list[dict[int, float]] = [{} for _ in range(self.config.total_bits)]
+
+        for row in weight_rows:
+            low = int(row["bit_low"])
+            high = int(row["bit_high"])
+            w_sum = float(row["weight_sum"])
+            ref = int(row["ref_count"])
+            eff = float(row["effective_weight"])
+            if ref <= 0:
+                continue
+            new_pair_state[(low, high)] = (w_sum, ref)
+            new_adj[low][high] = eff
+            new_adj[high][low] = eff
+
+        ep_ids = [str(r["episode_id"]) for r in ep_rows]
+        with self._lock:
+            self._pair_state = new_pair_state
+            self._adj = new_adj
+            self._row_cache.clear()
+            self._dirty_rows.clear()
+            self._active_ca3_set = set(ep_ids)
+
+        return len(new_pair_state)
+
+    def separate_pattern(
+        self,
+        episode_id: str,
+        raw_sdr: SDREncodingResult,
+        neighbor_bits_map: dict[str, tuple[int, ...]],
+        context_salt: str = "",
+    ) -> tuple[tuple[int, ...], bool]:
+        raw_bits = raw_sdr.active_bits
+        if not raw_bits or not neighbor_bits_map:
+            return raw_bits, False
+
+        raw_set = set(raw_bits)
+        symbol_set = set(raw_sdr.symbol_bits)
+
+        union_neighbor_bits: set[int] = set()
+        shared_counts: dict[int, int] = {}
+        max_overlap_ratio = 0.0
+
+        for n_bits in neighbor_bits_map.values():
+            n_set = set(n_bits)
+            union_neighbor_bits.update(n_set)
+            overlap = raw_set & n_set
+            ratio = len(overlap) / float(len(raw_set))
+            if ratio > max_overlap_ratio:
+                max_overlap_ratio = ratio
+            for b in overlap:
+                shared_counts[b] = shared_counts.get(b, 0) + 1
+
+        if max_overlap_ratio <= self.config.dg_max_overlap_ratio:
+            return raw_bits, False
+
+        max_allowed_shared = max(1, int(math.floor(self.config.dg_max_overlap_ratio * len(raw_set))))
+
+        kept_bits: set[int] = set(symbol_set)
+        non_symbol_raw = [b for b in raw_bits if b not in symbol_set]
+        non_overlapping = [b for b in non_symbol_raw if b not in union_neighbor_bits]
+        overlapping = [b for b in non_symbol_raw if b in union_neighbor_bits]
+
+        kept_bits.update(non_overlapping)
+        overlapping.sort(
+            key=lambda b: (
+                0 if b >= self.config.context_start else 1,
+                shared_counts.get(b, 0),
+                b,
+            )
+        )
+
+        current_kept_per_neighbor = {
+            nid: len(kept_bits & set(nbits)) for nid, nbits in neighbor_bits_map.items()
+        }
+        neighbor_sets = {nid: set(nbits) for nid, nbits in neighbor_bits_map.items()}
+
+        inhibited_count = 0
+        for b in overlapping:
+            exceeds = any(
+                (current_kept_per_neighbor[nid] + 1) > max_allowed_shared
+                for nid, nset in neighbor_sets.items()
+                if b in nset
+            )
+            if not exceeds:
+                kept_bits.add(b)
+                for nid, nset in neighbor_sets.items():
+                    if b in nset:
+                        current_kept_per_neighbor[nid] += 1
+            else:
+                inhibited_count += 1
+
+        span_start = self.config.semantic_start
+        span_len = self.config.total_bits - span_start
+        forbidden = set(kept_bits) | union_neighbor_bits
+
+        salt_base = f"{episode_id}|{context_salt}"
+        for idx in range(inhibited_count):
+            attempt = 0
+            while True:
+                digest = hashlib.blake2b(
+                    f"{salt_base}#{idx}#{attempt}".encode("utf-8"),
+                    digest_size=8,
+                    person=b"SYN_DG01",
+                ).digest()
+                candidate_bit = span_start + (struct.unpack("<Q", digest)[0] % span_len)
+                if candidate_bit not in forbidden:
+                    kept_bits.add(candidate_bit)
+                    forbidden.add(candidate_bit)
+                    break
+                attempt += 1
+                if attempt > 256:
+                    if candidate_bit not in kept_bits:
+                        kept_bits.add(candidate_bit)
+                    break
+
+        return tuple(sorted(kept_bits)), True
+
+    def _evict_oldest_ca3_if_needed(self, tx: WriteTransactionContext) -> None:
+        effective_active = len(self._active_ca3_set - tx.ca3_staged_evictions)
+        if effective_active < self.config.ca3_max_active_episodes:
+            return
+
+        row = tx.conn.execute(
+            """
+            SELECT h.episode_id, h.ca3_attractor_seed, e.trust_bucket
+            FROM hippocampal_indices h
+            JOIN episodic_traces e ON e.episode_id = h.episode_id
+            WHERE h.is_protected = 0
+              AND h.ca3_attractor_seed != '[]'
+              AND e.status = 'ACTIVE'
+            ORDER BY e.consolidation_stage DESC, h.retention_score ASC, e.created_at ASC
+            LIMIT 1
+            """
+        ).fetchone()
+        if row is None:
+            return
+
+        evict_ep_id = str(row["episode_id"])
+        evict_bits = [int(b) for b in json.loads(row["ca3_attractor_seed"])]
+        evict_weight = TrustBucket(row["trust_bucket"]).default_ca3_weight
+
+        self._stage_decrement_pairs(tx, evict_bits, evict_weight)
+        tx.conn.execute(
+            "UPDATE hippocampal_indices SET ca3_attractor_seed = '[]' WHERE episode_id = ?",
+            (evict_ep_id,),
+        )
+        tx.ca3_staged_evictions.add(evict_ep_id)
+        tx.after_commit(lambda eid=evict_ep_id: self._remove_active_episode_ram(eid))
+
+    def _remove_active_episode_ram(self, episode_id: str) -> None:
+        with self._lock:
+            self._active_ca3_set.discard(episode_id)
+
+    def _stage_decrement_pairs(
+        self,
+        tx: WriteTransactionContext,
+        bits: Sequence[int],
+        weight_delta: float,
+    ) -> None:
+        unique_bits = sorted(set(int(b) for b in bits))
+        if len(unique_bits) < 2:
+            return
+
+        updates: list[tuple[int, int, float, int, float]] = []
+        deletes: list[tuple[int, int]] = []
+        ram_deltas: list[tuple[int, int, float, int, float]] = []
+
+        with self._lock:
+            for i in range(len(unique_bits)):
+                low = unique_bits[i]
+                for j in range(i + 1, len(unique_bits)):
+                    high = unique_bits[j]
+                    pair = (low, high)
+                    if pair in tx.ca3_staged_pairs:
+                        cur_sum, cur_ref = tx.ca3_staged_pairs[pair]
+                    else:
+                        cur_sum, cur_ref = self._pair_state.get(pair, (0.0, 0))
+                    if cur_ref <= 0:
+                        continue
+                    new_ref = cur_ref - 1
+                    new_sum = max(0.0, cur_sum - weight_delta) if new_ref > 0 else 0.0
+                    new_eff = self._effective_weight(new_sum, new_ref)
+                    tx.ca3_staged_pairs[pair] = (new_sum, new_ref)
+                    if new_ref == 0:
+                        deletes.append(pair)
+                    else:
+                        updates.append((low, high, new_sum, new_ref, new_eff))
+                    ram_deltas.append((low, high, new_sum, new_ref, new_eff))
+
+        if deletes:
+            tx.conn.executemany(
+                "DELETE FROM ca3_weights WHERE bit_low = ? AND bit_high = ?",
+                deletes,
+            )
+        if updates:
+            tx.conn.executemany(
+                """
+                INSERT INTO ca3_weights (bit_low, bit_high, weight_sum, ref_count, effective_weight)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(bit_low, bit_high) DO UPDATE SET
+                    weight_sum = excluded.weight_sum,
+                    ref_count = excluded.ref_count,
+                    effective_weight = excluded.effective_weight
+                """,
+                updates,
+            )
+        if ram_deltas:
+            tx.after_commit(lambda d=ram_deltas: self._apply_ram_deltas(d))
+
+    def record_episode_weights(
+        self,
+        tx: WriteTransactionContext,
+        episode_id: str,
+        ca3_bits: Sequence[int],
+        trust_weight: float,
+    ) -> None:
+        unique_bits = sorted(set(int(b) for b in ca3_bits))
+
+        with self._lock:
+            self._evict_oldest_ca3_if_needed(tx)
+
+            upserts: list[tuple[int, int, float, int, float]] = []
+            ram_deltas: list[tuple[int, int, float, int, float]] = []
+
+            for i in range(len(unique_bits)):
+                low = unique_bits[i]
+                for j in range(i + 1, len(unique_bits)):
+                    high = unique_bits[j]
+                    pair = (low, high)
+                    if pair in tx.ca3_staged_pairs:
+                        cur_sum, cur_ref = tx.ca3_staged_pairs[pair]
+                    else:
+                        cur_sum, cur_ref = self._pair_state.get(pair, (0.0, 0))
+                    new_sum = cur_sum + trust_weight
+                    new_ref = cur_ref + 1
+                    new_eff = self._effective_weight(new_sum, new_ref)
+                    tx.ca3_staged_pairs[pair] = (new_sum, new_ref)
+                    upserts.append((low, high, new_sum, new_ref, new_eff))
+                    ram_deltas.append((low, high, new_sum, new_ref, new_eff))
+
+        tx.ca3_staged_evictions.discard(episode_id)
+        if upserts:
+            tx.conn.executemany(
+                """
+                INSERT INTO ca3_weights (bit_low, bit_high, weight_sum, ref_count, effective_weight)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(bit_low, bit_high) DO UPDATE SET
+                    weight_sum = excluded.weight_sum,
+                    ref_count = excluded.ref_count,
+                    effective_weight = excluded.effective_weight
+                """,
+                upserts,
+            )
+
+        def _commit_ram() -> None:
+            self._apply_ram_deltas(ram_deltas)
+            with self._lock:
+                self._active_ca3_set.add(episode_id)
+
+        tx.after_commit(_commit_ram)
+
+    def remove_episode_weights(
+        self,
+        tx: WriteTransactionContext,
+        episode_id: str,
+        ca3_bits: Sequence[int],
+        trust_weight: float,
+    ) -> None:
+        self._stage_decrement_pairs(tx, ca3_bits, trust_weight)
+        tx.ca3_staged_evictions.add(episode_id)
+        tx.after_commit(lambda eid=episode_id: self._remove_active_episode_ram(eid))
+
+    def _apply_ram_deltas(self, deltas: list[tuple[int, int, float, int, float]]) -> None:
+        with self._lock:
+            for low, high, w_sum, ref, eff in deltas:
+                pair = (low, high)
+                if ref <= 0:
+                    self._pair_state.pop(pair, None)
+                    self._adj[low].pop(high, None)
+                    self._adj[high].pop(low, None)
+                else:
+                    self._pair_state[pair] = (w_sum, ref)
+                    self._adj[low][high] = eff
+                    self._adj[high][low] = eff
+                self._dirty_rows.add(low)
+                self._dirty_rows.add(high)
+
+    def _get_row_arrays_locked(
+        self,
+        bit_idx: int,
+        staged_pairs: dict[tuple[int, int], tuple[float, int]] | None = None,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        if staged_pairs:
+            base_row = dict(self._adj[bit_idx])
+            for (low, high), (w_sum, ref) in staged_pairs.items():
+                if low == bit_idx:
+                    other = high
+                elif high == bit_idx:
+                    other = low
+                else:
+                    continue
+                if ref <= 0:
+                    base_row.pop(other, None)
+                else:
+                    base_row[other] = self._effective_weight(w_sum, ref)
+            if not base_row:
+                return None
+            return (
+                np.asarray(list(base_row.keys()), dtype=np.int32),
+                np.asarray(list(base_row.values()), dtype=np.float32),
+            )
+
+        if bit_idx in self._dirty_rows:
+            self._dirty_rows.discard(bit_idx)
+            row = self._adj[bit_idx]
+            if not row:
+                self._row_cache.pop(bit_idx, None)
+                return None
+            cols = np.asarray(list(row.keys()), dtype=np.int32)
+            vals = np.asarray(list(row.values()), dtype=np.float32)
+            self._row_cache[bit_idx] = (cols, vals)
+            return cols, vals
+
+        cached = self._row_cache.get(bit_idx)
+        if cached is not None:
+            return cached
+        row = self._adj[bit_idx]
+        if not row:
+            return None
+        cols = np.asarray(list(row.keys()), dtype=np.int32)
+        vals = np.asarray(list(row.values()), dtype=np.float32)
+        self._row_cache[bit_idx] = (cols, vals)
+        return cols, vals
+
+    def complete_pattern(
+        self,
+        query_bits: Sequence[int],
+        target_k: int = 64,
+        max_iterations: int | None = None,
+        staged_pairs_overlay: dict[tuple[int, int], tuple[float, int]] | None = None,
+    ) -> tuple[int, ...]:
+        if not query_bits:
+            return ()
+
+        q_arr = np.unique(np.asarray(query_bits, dtype=np.int32))
+        if np.any((q_arr < 0) | (q_arr >= self.config.total_bits)):
+            raise ValueError(f"Query-Bits müssen in [0, {self.config.total_bits - 1}] liegen.")
+
+        iters = self.config.ca3_max_iterations if max_iterations is None else max_iterations
+        gamma = float(self.config.ca3_query_clamp_gamma)
+        k_cap = max(int(target_k), int(q_arr.size))
+
+        active = q_arr.copy()
+        with self._lock:
+            for _ in range(iters):
+                h = np.zeros(self.config.total_bits, dtype=np.float32)
+                has_ca3_signal = False
+                for bit_np in active:
+                    row_arr = self._get_row_arrays_locked(int(bit_np), staged_pairs=staged_pairs_overlay)
+                    if row_arr is None:
+                        continue
+                    cols, vals = row_arr
+                    h[cols] += vals
+                    has_ca3_signal = True
+
+                if not has_ca3_signal:
+                    return tuple(int(b) for b in q_arr)
+
+                h[q_arr] += gamma
+                peak = float(np.max(h))
+                if peak <= 0.0:
+                    break
+
+                min_excit = max(1e-6, 0.15 * peak)
+                eligible = np.flatnonzero(h >= min_excit)
+                if eligible.size == 0:
+                    break
+
+                if eligible.size > k_cap:
+                    el_scores = h[eligible]
+                    top_local = np.argpartition(el_scores, -k_cap)[-k_cap:]
+                    next_bits = np.sort(eligible[top_local]).astype(np.int32, copy=False)
+                else:
+                    next_bits = np.sort(eligible).astype(np.int32, copy=False)
+
+                if np.array_equal(next_bits, active):
+                    active = next_bits
+                    break
+                active = next_bits
+
+        return tuple(int(b) for b in active)
+''',
+    "synapse_cls/core/procedural.py": r'''
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from synapse_cls.config import SynapseConfig
+from synapse_cls.core.sdr import pack_bits, unpack_bits
+from synapse_cls.core.storage import WriteTransactionContext
+from synapse_cls.models import ProceduralPolicySummary, SemanticTriple, canonical_json
+
+
+@dataclass(slots=True)
+class ProceduralPolicyRecord:
+    policy_id: str
+    trigger_bits: tuple[int, ...]
+    trigger_sdr_blob: bytes
+    action_plan: list[dict[str, Any]]
+    q_value: float
+    success_rate: float
+    execution_count: int
+    stiffness: float
+    source_episode_ids: tuple[str, ...]
+    updated_at: int
+
+    def to_summary(self) -> ProceduralPolicySummary:
+        return ProceduralPolicySummary(
+            policy_id=self.policy_id,
+            action_plan=self.action_plan,
+            q_value=self.q_value,
+            success_rate=self.success_rate,
+            execution_count=self.execution_count,
+            stiffness=self.stiffness,
+            source_episode_ids=self.source_episode_ids,
+            updated_at=self.updated_at,
+        )
+
+
+class BasalGangliaProceduralMemory:
+    """Basalganglien-Routinen (Condition-SDR -> Action-Policy) mit TD-Update, Stiffness & Policy-Merging."""
+
+    def __init__(self, config: SynapseConfig | None = None) -> None:
+        self.config = config or SynapseConfig()
+        self._lock = threading.RLock()
+        self._policies: dict[str, ProceduralPolicyRecord] = {}
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._policies)
+
+    def hydrate_from_db(self, conn: sqlite3.Connection) -> int:
+        rows = conn.execute(
+            """
+            SELECT policy_id, trigger_sdr_blob, action_plan_json, q_value,
+                   success_rate, execution_count, stiffness, source_episode_ids, updated_at
+            FROM procedural_policies
+            """
+        ).fetchall()
+
+        loaded: dict[str, ProceduralPolicyRecord] = {}
+        for row in rows:
+            blob = bytes(row["trigger_sdr_blob"])
+            bits = tuple(int(b) for b in unpack_bits(blob, self.config.total_bits))
+            loaded[str(row["policy_id"])] = ProceduralPolicyRecord(
+                policy_id=str(row["policy_id"]),
+                trigger_bits=bits,
+                trigger_sdr_blob=blob,
+                action_plan=list(json.loads(row["action_plan_json"])),
+                q_value=float(row["q_value"]),
+                success_rate=float(row["success_rate"]),
+                execution_count=int(row["execution_count"]),
+                stiffness=float(row["stiffness"]),
+                source_episode_ids=tuple(str(ep) for ep in json.loads(row["source_episode_ids"])),
+                updated_at=int(row["updated_at"]),
+            )
+
+        with self._lock:
+            self._policies = loaded
+        return len(loaded)
+
+    def list_policies(self) -> list[ProceduralPolicyRecord]:
+        with self._lock:
+            return sorted(self._policies.values(), key=lambda p: (-p.q_value, p.policy_id))
+
+    def get_policy(self, policy_id: str) -> ProceduralPolicyRecord | None:
+        with self._lock:
+            return self._policies.get(policy_id)
+
+    def remove_policy(self, policy_id: str) -> bool:
+        with self._lock:
+            return self._policies.pop(policy_id, None) is not None
+
+    def upsert_policy(self, policy: ProceduralPolicyRecord) -> None:
+        with self._lock:
+            self._policies[policy.policy_id] = policy
+
+    @staticmethod
+    def _action_signature(action_plan: Sequence[dict[str, Any]]) -> tuple[tuple[Any, ...], ...]:
+        sig: list[tuple[Any, ...]] = []
+        for step in action_plan:
+            triples_sig = tuple(
+                (
+                    str(t.get("subject", "")).strip().lower(),
+                    str(t.get("predicate", "")).strip().lower(),
+                    str(t.get("object", "")).strip().lower(),
+                )
+                for t in step.get("triples", ())
+            )
+            action_name = str(step.get("action", "")).strip().lower()
+            sig.append((action_name, triples_sig))
+        return tuple(sig)
+
+    @staticmethod
+    def _trigger_overlap_ratio(bits_a: Sequence[int], bits_b: Sequence[int]) -> float:
+        if not bits_a or not bits_b:
+            return 0.0
+        set_a = set(bits_a)
+        set_b = set(bits_b)
+        denom = max(len(set_a), len(set_b))
+        return len(set_a & set_b) / float(denom)
+
+    def match_policies(
+        self,
+        query_bits: Sequence[int],
+        min_overlap: int = 4,
+        top_k: int = 5,
+    ) -> list[tuple[ProceduralPolicyRecord, float]]:
+        if not query_bits:
+            return []
+        q_set = set(query_bits)
+        matches: list[tuple[ProceduralPolicyRecord, float]] = []
+        with self._lock:
+            for pol in self._policies.values():
+                ov = len(q_set & set(pol.trigger_bits))
+                if ov >= min_overlap:
+                    score = ov * (1.0 + max(0.0, pol.q_value))
+                    matches.append((pol, score))
+        matches.sort(key=lambda item: (-item[1], item[0].policy_id))
+        return matches[:top_k]
+
+    def distill_sequences(
+        self,
+        tx: WriteTransactionContext,
+        chains: Sequence[list[dict[str, Any]]],
+        now_ts: int,
+    ) -> tuple[int, int]:
+        if not chains:
+            return 0, 0
+
+        created = 0
+        merged = 0
+        alpha = float(self.config.td_learning_rate)
+        merge_thresh = float(self.config.routine_merge_overlap_threshold)
+
+        with self._lock:
+            staged_policies = dict(self._policies)
+
+        for chain in chains:
+            if len(chain) < 2:
+                continue
+
+            chain_ep_ids = [str(item["episode_id"]) for item in chain]
+            last_ctx = chain[-1].get("context_extra", {})
+            raw_reward = last_ctx.get("reward", 1.0)
+            reward = max(0.0, min(1.0, float(raw_reward)))
+            if reward < 0.5:
+                continue
+
+            trigger_bits = tuple(int(b) for b in chain[0]["active_bits"])
+            if not trigger_bits:
+                continue
+            trigger_blob = pack_bits(trigger_bits, self.config.total_bits)
+
+            action_plan: list[dict[str, Any]] = []
+            for step in chain[1:]:
+                step_triples = [
+                    {
+                        "subject": t.subject if isinstance(t, SemanticTriple) else t["subject"],
+                        "predicate": t.predicate if isinstance(t, SemanticTriple) else t["predicate"],
+                        "object": t.object if isinstance(t, SemanticTriple) else t["object"],
+                    }
+                    for t in step.get("triples", ())
+                ]
+                action_name = str(step.get("context_extra", {}).get("action", "execute_step"))
+                action_plan.append({"action": action_name, "triples": step_triples})
+
+            cand_sig = self._action_signature(action_plan)
+
+            best_merge: ProceduralPolicyRecord | None = None
+            best_ov = 0.0
+            already_distilled = False
+
+            for existing in staged_policies.values():
+                if set(chain_ep_ids).issubset(set(existing.source_episode_ids)):
+                    already_distilled = True
+                    break
+                if self._action_signature(existing.action_plan) != cand_sig:
+                    continue
+                core_a = [b for b in trigger_bits if b < self.config.context_start] or list(trigger_bits)
+                core_b = [b for b in existing.trigger_bits if b < self.config.context_start] or list(
+                    existing.trigger_bits
+                )
+                ov_core = self._trigger_overlap_ratio(core_a, core_b)
+                ov_full = self._trigger_overlap_ratio(trigger_bits, existing.trigger_bits)
+                ov = max(ov_core, ov_full)
+                if ov >= merge_thresh and ov > best_ov:
+                    best_ov = ov
+                    best_merge = existing
+
+            if already_distilled:
+                continue
+
+            if best_merge is not None:
+                new_q = best_merge.q_value + alpha * (reward - best_merge.q_value) * (
+                    1.0 - best_merge.stiffness
+                )
+                new_exec = best_merge.execution_count + 1
+                success_val = 1.0 if reward >= 0.5 else 0.0
+                new_sr = (
+                    (best_merge.success_rate * best_merge.execution_count) + success_val
+                ) / float(new_exec)
+                new_stiff = min(0.95, best_merge.stiffness + 0.1 * (1.0 - best_merge.stiffness))
+                merged_sources = tuple(sorted(set(best_merge.source_episode_ids) | set(chain_ep_ids)))
+
+                updated_rec = ProceduralPolicyRecord(
+                    policy_id=best_merge.policy_id,
+                    trigger_bits=best_merge.trigger_bits,
+                    trigger_sdr_blob=best_merge.trigger_sdr_blob,
+                    action_plan=best_merge.action_plan,
+                    q_value=round(new_q, 6),
+                    success_rate=round(new_sr, 6),
+                    execution_count=new_exec,
+                    stiffness=round(new_stiff, 6),
+                    source_episode_ids=merged_sources,
+                    updated_at=now_ts,
+                )
+                self._persist_policy(tx, updated_rec, new_episodes=chain_ep_ids)
+                staged_policies[updated_rec.policy_id] = updated_rec
+                merged += 1
+            else:
+                pol_id = f"pol_{uuid.uuid4().hex[:16]}"
+                init_stiff = 0.10
+                init_q = alpha * reward * (1.0 - init_stiff)
+                new_rec = ProceduralPolicyRecord(
+                    policy_id=pol_id,
+                    trigger_bits=trigger_bits,
+                    trigger_sdr_blob=trigger_blob,
+                    action_plan=action_plan,
+                    q_value=round(init_q, 6),
+                    success_rate=1.0 if reward >= 0.5 else 0.0,
+                    execution_count=1,
+                    stiffness=init_stiff,
+                    source_episode_ids=tuple(sorted(set(chain_ep_ids))),
+                    updated_at=now_ts,
+                )
+                self._persist_policy(tx, new_rec, new_episodes=chain_ep_ids)
+                staged_policies[new_rec.policy_id] = new_rec
+                created += 1
+
+        return created, merged
+
+    def _persist_policy(
+        self,
+        tx: WriteTransactionContext,
+        rec: ProceduralPolicyRecord,
+        new_episodes: Sequence[str],
+    ) -> None:
+        tx.conn.execute(
+            """
+            INSERT INTO procedural_policies (
+                policy_id, trigger_sdr_blob, action_plan_json, q_value,
+                success_rate, execution_count, stiffness, source_episode_ids, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(policy_id) DO UPDATE SET
+                trigger_sdr_blob = excluded.trigger_sdr_blob,
+                action_plan_json = excluded.action_plan_json,
+                q_value = excluded.q_value,
+                success_rate = excluded.success_rate,
+                execution_count = excluded.execution_count,
+                stiffness = excluded.stiffness,
+                source_episode_ids = excluded.source_episode_ids,
+                updated_at = excluded.updated_at
+            """,
+            (
+                rec.policy_id,
+                rec.trigger_sdr_blob,
+                canonical_json(rec.action_plan),
+                rec.q_value,
+                rec.success_rate,
+                rec.execution_count,
+                rec.stiffness,
+                canonical_json(list(rec.source_episode_ids)),
+                rec.updated_at,
+            ),
+        )
+        tx.conn.executemany(
+            "INSERT OR IGNORE INTO procedural_policy_provenance (policy_id, episode_id) VALUES (?, ?)",
+            [(rec.policy_id, ep_id) for ep_id in set(new_episodes)],
+        )
+        tx.after_commit(lambda r=rec: self.upsert_policy(r))
+''',
+    "synapse_cls/api/__init__.py": r'''
+from synapse_cls.api.app import create_app
+
+__all__ = ["create_app"]
+''',
+    "synapse_cls/api/app.py": r'''
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from synapse_cls.core.engine import (
+    EpisodeNotFoundError,
+    GovernanceDeniedError,
+    RateLimitExceededError,
+    SynapseEngine,
+)
+from synapse_cls.models import (
+    AgentPolicy,
+    AuditOperation,
+    ConflictLink,
+    ConflictResolutionState,
+    ConsolidationResult,
+    ContextMetadata,
+    ProceduralPolicySummary,
+    PruningResult,
+    RecallResult,
+    ReconsolidateResult,
+    RememberResult,
+    SemanticTriple,
+    TrustBucket,
+    UnlearnResult,
+)
+
+
+class RememberRequest(BaseModel):
+    agent_id: str
+    text: str | None = None
+    symbols: list[str] | dict[str, Any] | None = None
+    triples: list[SemanticTriple] | None = None
+    context: ContextMetadata | None = None
+    tags: list[str] | None = None
+    requested_trust: TrustBucket | None = None
+    episode_id: str | None = None
+    prev_episode_id: str | None = None
+    replay_priority: float = 0.5
+    is_protected: bool = False
+
+
+class RecallRequest(BaseModel):
+    query_text: str | None = None
+    symbols: list[str] | dict[str, Any] | None = None
+    triples: list[SemanticTriple] | None = None
+    context: ContextMetadata | None = None
+    top_k: int = Field(default=5, ge=1, le=100)
+
+
+class ReconsolidateRequest(BaseModel):
+    agent_id: str
+    target_episode_id: str
+    new_triples: list[SemanticTriple]
+    new_text: str | None = None
+    new_symbols: list[str] | dict[str, Any] | None = None
+    new_context: ContextMetadata | None = None
+    conflict_id: str | None = None
+
+
+class UnlearnRequest(BaseModel):
+    agent_id: str
+    tag: str = Field(min_length=1)
+    checkpoint_wal: bool = True
+
+
+class SleepRequest(BaseModel):
+    batch_size: int = Field(default=50, ge=1, le=1000)
+    consolidation_step: float = Field(default=0.5, gt=0.0, le=1.0)
+    cycles: int = Field(default=1, ge=1, le=20)
+
+
+class PruneRequest(BaseModel):
+    agent_id: str = "system_admin"
+    retention_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    compress_only: bool = False
+
+
+class AgentPolicyUpdateRequest(BaseModel):
+    admin_agent_id: str = "system_admin"
+    max_trust_bucket: TrustBucket | None = None
+    can_write: bool | None = None
+    can_reconsolidate: bool | None = None
+    can_unlearn: bool | None = None
+    is_quarantined: bool | None = None
+    rate_limit_per_min: int | None = Field(default=None, ge=0)
+
+
+def create_app(engine: SynapseEngine) -> FastAPI:
+    app = FastAPI(title="SYNAPSE-CLS API", version="0.1.0")
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "indexed_entries": len(engine.index),
+            "working_memory_slots": len(engine.working_memory),
+            "ca3_active_episodes": engine.hippocampus.active_episode_count(),
+            "ca3_pairs": engine.hippocampus.ca3_pair_count(),
+            "semantic_nodes": len(engine.semantic_memory.list_nodes()),
+            "procedural_policies": len(engine.procedural_memory),
+        }
+
+    @app.post("/remember", response_model=RememberResult)
+    def remember(req: RememberRequest) -> RememberResult:
+        try:
+            return engine.encode_episode(
+                agent_id=req.agent_id,
+                text=req.text,
+                symbols=req.symbols,
+                triples=req.triples,
+                context=req.context,
+                tags=req.tags,
+                requested_trust=req.requested_trust,
+                episode_id=req.episode_id,
+                prev_episode_id=req.prev_episode_id,
+                replay_priority=req.replay_priority,
+                is_protected=req.is_protected,
+            )
+        except RateLimitExceededError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except GovernanceDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.post("/recall", response_model=RecallResult)
+    def recall(req: RecallRequest) -> RecallResult:
+        return engine.retrieve_and_reconstruct(
+            query_text=req.query_text,
+            symbols=req.symbols,
+            triples=req.triples,
+            context=req.context,
+            top_k=req.top_k,
+        )
+
+    @app.post("/reconsolidate", response_model=ReconsolidateResult)
+    def reconsolidate(req: ReconsolidateRequest) -> ReconsolidateResult:
+        try:
+            return engine.reconsolidate(
+                agent_id=req.agent_id,
+                target_episode_id=req.target_episode_id,
+                new_triples=req.new_triples,
+                new_text=req.new_text,
+                new_symbols=req.new_symbols,
+                new_context=req.new_context,
+                conflict_id=req.conflict_id,
+            )
+        except EpisodeNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except GovernanceDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.post("/unlearn", response_model=UnlearnResult)
+    def unlearn(req: UnlearnRequest) -> UnlearnResult:
+        try:
+            return engine.unlearn_tag(
+                agent_id=req.agent_id,
+                tag=req.tag,
+                checkpoint_wal=req.checkpoint_wal,
+            )
+        except GovernanceDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.post("/sleep", response_model=ConsolidationResult)
+    def sleep(req: SleepRequest) -> ConsolidationResult:
+        return engine.consolidate_and_replay(
+            batch_size=req.batch_size,
+            consolidation_step=req.consolidation_step,
+            cycles=req.cycles,
+        )
+
+    @app.post("/prune", response_model=PruningResult)
+    def prune(req: PruneRequest) -> PruningResult:
+        try:
+            return engine.execute_pruning_cycle(
+                agent_id=req.agent_id,
+                retention_threshold=req.retention_threshold,
+                compress_only=req.compress_only,
+            )
+        except GovernanceDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.get("/conflicts", response_model=list[ConflictLink])
+    def conflicts(
+        state: ConflictResolutionState | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> list[ConflictLink]:
+        return engine.list_conflicts(state=state, limit=limit)
+
+    @app.get("/audit")
+    def audit(
+        operation: AuditOperation | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> list[dict[str, Any]]:
+        return engine.list_audit_log(limit=limit, operation=operation)
+
+    @app.get("/policies/procedural", response_model=list[ProceduralPolicySummary])
+    def procedural_policies() -> list[ProceduralPolicySummary]:
+        return [p.to_summary() for p in engine.procedural_memory.list_policies()]
+
+    @app.get("/agents/{agent_id}/policy", response_model=AgentPolicy)
+    def get_policy(agent_id: str) -> AgentPolicy:
+        pol = engine.get_agent_policy(agent_id)
+        if pol is None:
+            raise HTTPException(status_code=404, detail=f"Agent {agent_id!r} nicht gefunden.")
+        return pol
+
+    @app.put("/agents/{agent_id}/policy", response_model=AgentPolicy)
+    def put_policy(agent_id: str, req: AgentPolicyUpdateRequest) -> AgentPolicy:
+        try:
+            return engine.update_agent_policy(
+                admin_agent_id=req.admin_agent_id,
+                target_agent_id=agent_id,
+                max_trust_bucket=req.max_trust_bucket,
+                can_write=req.can_write,
+                can_reconsolidate=req.can_reconsolidate,
+                can_unlearn=req.can_unlearn,
+                is_quarantined=req.is_quarantined,
+                rate_limit_per_min=req.rate_limit_per_min,
+            )
+        except GovernanceDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    return app
+''',
+    "synapse_cls/mcp/__init__.py": r'''
+from synapse_cls.mcp.server import SynapseMCPTools, create_mcp_server
+
+__all__ = ["SynapseMCPTools", "create_mcp_server"]
+''',
+    "synapse_cls/mcp/server.py": r'''
+from __future__ import annotations
+
+from typing import Any
+
+from synapse_cls.core.engine import SynapseEngine
+from synapse_cls.models import ContextMetadata, SemanticTriple
+
+
+class SynapseMCPTools:
+    """Transportunabhängige MCP-Tool-Implementierung für Claude & Hermes."""
+
+    def __init__(self, engine: SynapseEngine) -> None:
+        self.engine = engine
+
+    def remember(
+        self,
+        agent_id: str,
+        text: str | None = None,
+        symbols: list[str] | None = None,
+        triples: list[dict[str, Any]] | None = None,
+        tags: list[str] | None = None,
+        location: str | None = None,
+        session_id: str | None = None,
+        timestamp: int | None = None,
+        episode_id: str | None = None,
+        prev_episode_id: str | None = None,
+    ) -> dict[str, Any]:
+        parsed_triples = (
+            [SemanticTriple.model_validate(t) for t in triples] if triples is not None else None
+        )
+        ctx = (
+            ContextMetadata(
+                timestamp=timestamp,
+                location=location,
+                session_id=session_id,
+                agent_id=agent_id,
+            )
+            if (location is not None or session_id is not None or timestamp is not None)
+            else None
+        )
+        res = self.engine.encode_episode(
+            agent_id=agent_id,
+            text=text,
+            symbols=symbols,
+            triples=parsed_triples,
+            context=ctx,
+            tags=tags,
+            episode_id=episode_id,
+            prev_episode_id=prev_episode_id,
+        )
+        return res.model_dump(mode="json")
+
+    def recall(
+        self,
+        query_text: str | None = None,
+        symbols: list[str] | None = None,
+        location: str | None = None,
+        session_id: str | None = None,
+        timestamp: int | None = None,
+        top_k: int = 5,
+    ) -> dict[str, Any]:
+        ctx = (
+            ContextMetadata(timestamp=timestamp, location=location, session_id=session_id)
+            if (location is not None or session_id is not None or timestamp is not None)
+            else None
+        )
+        res = self.engine.retrieve_and_reconstruct(
+            query_text=query_text,
+            symbols=symbols,
+            context=ctx,
+            top_k=top_k,
+        )
+        return res.model_dump(mode="json")
+
+    def reconsolidate(
+        self,
+        agent_id: str,
+        target_episode_id: str,
+        new_triples: list[dict[str, Any]],
+        new_text: str | None = None,
+        new_symbols: list[str] | None = None,
+        conflict_id: str | None = None,
+    ) -> dict[str, Any]:
+        parsed_triples = [SemanticTriple.model_validate(t) for t in new_triples]
+        res = self.engine.reconsolidate(
+            agent_id=agent_id,
+            target_episode_id=target_episode_id,
+            new_triples=parsed_triples,
+            new_text=new_text,
+            new_symbols=new_symbols,
+            conflict_id=conflict_id,
+        )
+        return res.model_dump(mode="json")
+
+    def unlearn_tag(self, agent_id: str, tag: str) -> dict[str, Any]:
+        res = self.engine.unlearn_tag(agent_id=agent_id, tag=tag)
+        return res.model_dump(mode="json")
+
+
+def create_mcp_server(engine: SynapseEngine, name: str = "SYNAPSE-CLS") -> Any:
+    try:
+        from mcp.server import MCPServer as _ServerCls
+    except ImportError:
+        from mcp.server.fastmcp import FastMCP as _ServerCls
+
+    tools = SynapseMCPTools(engine)
+    mcp = _ServerCls(name)
+
+    @mcp.tool()
+    def remember(
+        agent_id: str,
+        text: str | None = None,
+        symbols: list[str] | None = None,
+        triples: list[dict[str, Any]] | None = None,
+        tags: list[str] | None = None,
+        location: str | None = None,
+        session_id: str | None = None,
+        timestamp: int | None = None,
+        episode_id: str | None = None,
+        prev_episode_id: str | None = None,
+    ) -> dict[str, Any]:
+        return tools.remember(
+            agent_id=agent_id,
+            text=text,
+            symbols=symbols,
+            triples=triples,
+            tags=tags,
+            location=location,
+            session_id=session_id,
+            timestamp=timestamp,
+            episode_id=episode_id,
+            prev_episode_id=prev_episode_id,
+        )
+
+    @mcp.tool()
+    def recall(
+        query_text: str | None = None,
+        symbols: list[str] | None = None,
+        location: str | None = None,
+        session_id: str | None = None,
+        timestamp: int | None = None,
+        top_k: int = 5,
+    ) -> dict[str, Any]:
+        return tools.recall(
+            query_text=query_text,
+            symbols=symbols,
+            location=location,
+            session_id=session_id,
+            timestamp=timestamp,
+            top_k=top_k,
+        )
+
+    @mcp.tool()
+    def reconsolidate(
+        agent_id: str,
+        target_episode_id: str,
+        new_triples: list[dict[str, Any]],
+        new_text: str | None = None,
+        new_symbols: list[str] | None = None,
+        conflict_id: str | None = None,
+    ) -> dict[str, Any]:
+        return tools.reconsolidate(
+            agent_id=agent_id,
+            target_episode_id=target_episode_id,
+            new_triples=new_triples,
+            new_text=new_text,
+            new_symbols=new_symbols,
+            conflict_id=conflict_id,
+        )
+
+    @mcp.tool()
+    def unlearn_tag(agent_id: str, tag: str) -> dict[str, Any]:
+        return tools.unlearn_tag(agent_id=agent_id, tag=tag)
+
+    return mcp
+''',
+    "tests/__init__.py": r'''
+# Testpaket für SYNAPSE-CLS
+''',
+    "tests/test_config_and_models.py": r'''
+from __future__ import annotations
+
+import pytest
+
+from synapse_cls.config import SynapseConfig
+from synapse_cls.core.sdr import pack_bits
+from synapse_cls.models import (
+    ContextMetadata,
+    SemanticTriple,
+    TrustBucket,
+    compute_episode_content_hash,
+)
+
+
+def test_config_layout_validation() -> None:
+    cfg = SynapseConfig()
+    assert cfg.total_bits == 8192
+    assert cfg.sdr_byte_length == 1024
+    assert cfg.symbol_start + cfg.symbol_size == cfg.semantic_start
+    assert cfg.semantic_start + cfg.semantic_size == cfg.context_start
+    assert cfg.context_start + cfg.context_size == cfg.total_bits
+
+    with pytest.raises(ValueError):
+        SynapseConfig(symbol_size=1000)
+
+    with pytest.raises(ValueError):
+        SynapseConfig(gap_ratio_secured_max=0.5, gap_ratio_probable_max=0.4)
+
+
+def test_trust_bucket_monotonicity() -> None:
+    assert TrustBucket.TRUSTED_INTERNAL.can_override(TrustBucket.SYSTEM_UI)
+    assert TrustBucket.TRUSTED_INTERNAL.can_override(TrustBucket.VERIFIED_AGENT)
+    assert TrustBucket.TRUSTED_INTERNAL.can_override(TrustBucket.UNVERIFIED_CHAT)
+    assert not TrustBucket.UNVERIFIED_CHAT.can_override(TrustBucket.VERIFIED_AGENT)
+    assert not TrustBucket.VERIFIED_AGENT.can_override(TrustBucket.TRUSTED_INTERNAL)
+
+
+def test_content_hash_determinism_and_tamper_sensitivity() -> None:
+    blob = pack_bits([1, 42, 3075, 6200])
+    triples = [SemanticTriple(subject="Auth-Service", predicate="uses_port", object="8080")]
+    ctx = ContextMetadata(timestamp=1796673600, location="prod/eu", session_id="s1", agent_id="hermes")
+
+    h1 = compute_episode_content_hash(
+        "ep_1", blob, triples, "hermes", TrustBucket.TRUSTED_INTERNAL, 1796673600, ctx
+    )
+    h2 = compute_episode_content_hash(
+        "ep_1",
+        blob,
+        [{"object": "8080", "confidence": 1.0, "predicate": "uses_port", "source_episode_ids": [], "subject": "Auth-Service"}],
+        "hermes",
+        "TRUSTED_INTERNAL",
+        1796673600,
+        {"agent_id": "hermes", "extra": {}, "location": "prod/eu", "session_id": "s1", "timestamp": 1796673600},
+    )
+    assert len(h1) == 64
+    assert h1 == h2
+
+    assert compute_episode_content_hash(
+        "ep_2", blob, triples, "hermes", TrustBucket.TRUSTED_INTERNAL, 1796673600, ctx
+    ) != h1
+    assert compute_episode_content_hash(
+        "ep_1", blob, triples, "hermes", TrustBucket.UNVERIFIED_CHAT, 1796673600, ctx
+    ) != h1
+    assert compute_episode_content_hash(
+        "ep_1",
+        blob,
+        [SemanticTriple(subject="Auth-Service", predicate="uses_port", object="9443")],
+        "hermes",
+        TrustBucket.TRUSTED_INTERNAL,
+        1796673600,
+        ctx,
+    ) != h1
+''',
+    "tests/test_storage_wal.py": r'''
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from synapse_cls.core.sdr import pack_bits
+from synapse_cls.core.storage import SQLiteWALManager
+from synapse_cls.models import (
+    AuditOperation,
+    ContextMetadata,
+    SemanticTriple,
+    TrustBucket,
+    canonical_json,
+    compute_episode_content_hash,
+)
+
+
+def _insert_dummy_episode(
+    conn: sqlite3.Connection,
+    episode_id: str,
+    agent_id: str = "hermes",
+    bits: list[int] | None = None,
+) -> None:
+    active = bits or [5, 100, 3100, 6200]
+    blob = pack_bits(active)
+    triples = [SemanticTriple(subject="svc", predicate="port", object="8080")]
+    ctx = ContextMetadata(timestamp=1796673600, agent_id=agent_id)
+    content_hash = compute_episode_content_hash(
+        episode_id=episode_id,
+        sdr_blob=blob,
+        canonical_triples=triples,
+        agent_id=agent_id,
+        trust_bucket=TrustBucket.TRUSTED_INTERNAL,
+        created_at=1796673600,
+        context_meta=ctx,
+    )
+    conn.execute(
+        """
+        INSERT INTO episodic_traces (
+            episode_id, agent_id, sdr_blob, active_bits_json, context_meta_json,
+            canonical_triples, raw_summary_ref, trust_bucket, consolidation_stage,
+            is_labilized, status, tags_json, content_hash, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            episode_id,
+            agent_id,
+            blob,
+            "[5,100,3100,6200]",
+            canonical_json(ctx.model_dump(mode="json")),
+            canonical_json([t.model_dump(mode="json") for t in triples]),
+            "raw",
+            TrustBucket.TRUSTED_INTERNAL.value,
+            0.0,
+            0,
+            "ACTIVE",
+            '["infra_prod"]',
+            content_hash,
+            1796673600,
+            1796673600,
+        ),
+    )
+
+
+def test_wal_pragmas_and_default_policies(tmp_path: Path) -> None:
+    db_path = tmp_path / "synapse.db"
+    mgr = SQLiteWALManager(db_path)
+    mgr.initialize()
+    try:
+        with mgr.read_connection() as rconn:
+            assert str(rconn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+            assert int(rconn.execute("PRAGMA foreign_keys").fetchone()[0]) == 1
+            assert int(rconn.execute("PRAGMA query_only").fetchone()[0]) == 1
+
+            rows = rconn.execute("SELECT agent_id FROM agent_policies").fetchall()
+            agents = {row["agent_id"] for row in rows}
+            assert {"system_admin", "hermes", "claude", "chatgpt", "dashboard_ui"} <= agents
+    finally:
+        mgr.close()
+
+
+def test_foreign_key_cascade_and_check_constraints(tmp_path: Path) -> None:
+    mgr = SQLiteWALManager(tmp_path / "synapse.db")
+    mgr.initialize()
+    try:
+        with mgr.write_transaction() as tx:
+            _insert_dummy_episode(tx.conn, "ep_1")
+            tx.conn.execute(
+                """
+                INSERT INTO hippocampal_indices (episode_id, dg_separated_bits, ca3_attractor_seed)
+                VALUES ('ep_1', '[5,100]', '[5,100]')
+                """
+            )
+            tx.conn.execute(
+                """
+                INSERT INTO conflict_links (conflict_id, new_episode_id, existing_target_id, conflict_reason, created_at)
+                VALUES ('c_1', 'ep_1', 'ep_0', 'SYMBOL_CONTRADICTION', 1796673600)
+                """
+            )
+
+        with mgr.write_transaction() as tx:
+            tx.conn.execute("DELETE FROM episodic_traces WHERE episode_id = 'ep_1'")
+
+        with mgr.read_connection() as rconn:
+            assert rconn.execute("SELECT COUNT(*) FROM hippocampal_indices").fetchone()[0] == 0
+            assert rconn.execute("SELECT COUNT(*) FROM conflict_links").fetchone()[0] == 0
+
+        with pytest.raises(sqlite3.IntegrityError):
+            with mgr.write_transaction() as tx:
+                tx.conn.execute(
+                    """
+                    INSERT INTO episodic_traces (
+                        episode_id, agent_id, sdr_blob, active_bits_json, context_meta_json,
+                        canonical_triples, trust_bucket, content_hash, created_at, updated_at
+                    ) VALUES ('bad', 'hermes', X'00', '[]', '{}', '[]', 'TRUSTED_INTERNAL',
+                              '0000000000000000000000000000000000000000000000000000000000000000', 1, 1)
+                    """
+                )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            with mgr.write_transaction() as tx:
+                tx.conn.execute(
+                    "INSERT INTO ca3_weights (bit_low, bit_high, weight_sum, ref_count) VALUES (10, 5, 1.0, 1)"
+                )
+    finally:
+        mgr.close()
+
+
+def test_write_through_consistency_and_savepoint_rollback(tmp_path: Path) -> None:
+    mgr = SQLiteWALManager(tmp_path / "synapse.db")
+    mgr.initialize()
+    ram_events: list[str] = []
+    try:
+        with pytest.raises(RuntimeError):
+            with mgr.write_transaction() as tx:
+                _insert_dummy_episode(tx.conn, "ep_rollback")
+                tx.after_commit(lambda: ram_events.append("ep_rollback"))
+                raise RuntimeError("Simulierter Fehler vor Commit")
+
+        assert ram_events == []
+        with mgr.read_connection() as rconn:
+            assert rconn.execute("SELECT COUNT(*) FROM episodic_traces").fetchone()[0] == 0
+
+        with mgr.write_transaction() as tx:
+            _insert_dummy_episode(tx.conn, "ep_outer")
+            tx.after_commit(lambda: ram_events.append("ep_outer"))
+
+            with pytest.raises(ValueError):
+                with tx.savepoint("pre_prune_check"):
+                    _insert_dummy_episode(tx.conn, "ep_inner_aborted")
+                    tx.after_commit(lambda: ram_events.append("ep_inner_aborted"))
+                    raise ValueError("Schutzschalter ausgelöst")
+
+            mgr.append_audit_log(
+                tx.conn,
+                "system_admin",
+                AuditOperation.PRUNE_ROLLBACK,
+                "ep_outer",
+                {"reason": "circuit_breaker"},
+            )
+
+        assert ram_events == ["ep_outer"]
+        with mgr.read_connection() as rconn:
+            ids = {r[0] for r in rconn.execute("SELECT episode_id FROM episodic_traces").fetchall()}
+            assert ids == {"ep_outer"}
+    finally:
+        mgr.close()
+
+
+def test_concurrent_readers_and_serialized_writers_no_locks(tmp_path: Path) -> None:
+    mgr = SQLiteWALManager(tmp_path / "synapse.db")
+    mgr.initialize()
+    errors: list[BaseException] = []
+    stop_event = threading.Event()
+    read_iterations = 0
+    read_lock = threading.Lock()
+
+    def writer_worker(worker_idx: int) -> None:
+        try:
+            for i in range(25):
+                ep_id = f"w{worker_idx}_ep{i}"
+                with mgr.write_transaction() as tx:
+                    _insert_dummy_episode(tx.conn, ep_id)
+                time.sleep(0.001)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    def reader_worker() -> None:
+        nonlocal read_iterations
+        try:
+            while not stop_event.is_set():
+                with mgr.read_connection() as rconn:
+                    _ = rconn.execute("SELECT COUNT(*) FROM episodic_traces").fetchone()[0]
+                with read_lock:
+                    read_iterations += 1
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    try:
+        readers = [threading.Thread(target=reader_worker) for _ in range(3)]
+        writers = [threading.Thread(target=writer_worker, args=(idx,)) for idx in range(2)]
+        for r in readers:
+            r.start()
+        for w in writers:
+            w.start()
+        for w in writers:
+            w.join()
+        stop_event.set()
+        for r in readers:
+            r.join()
+
+        assert not errors
+        assert read_iterations > 0
+        with mgr.read_connection() as rconn:
+            assert rconn.execute("SELECT COUNT(*) FROM episodic_traces").fetchone()[0] == 50
+    finally:
+        mgr.close()
+''',
+    "tests/test_sdr_encoder.py": r'''
+from __future__ import annotations
+
+import numpy as np
+
+from synapse_cls.config import SynapseConfig
+from synapse_cls.core.sdr import SDREncoder, pack_bits, unpack_bits
+from synapse_cls.models import ContextMetadata, SemanticTriple
+
+
+def test_pack_unpack_roundtrip() -> None:
+    bits = [0, 17, 3071, 3072, 6143, 6144, 8191]
+    blob = pack_bits(bits)
+    assert len(blob) == 1024
+    unpacked = unpack_bits(blob)
+    assert unpacked.tolist() == bits
+
+
+def test_subspace_isolation_long_text_does_not_evict_symbols_or_context() -> None:
+    cfg = SynapseConfig()
+    enc = SDREncoder(cfg)
+
+    long_text = " ".join(["distributed telemetry metrics kubernetes cluster observability"] * 120)
+    res_long = enc.encode(
+        text=long_text,
+        symbols=["port:9443", "service:auth"],
+        context=ContextMetadata(timestamp=1796673600, location="prod/eu", agent_id="hermes"),
+    )
+    res_sym_only = enc.encode(symbols=["port:9443", "service:auth"])
+
+    assert len(res_long.symbol_bits) <= cfg.symbol_k
+    assert len(res_long.semantic_bits) == cfg.semantic_k
+    assert len(res_long.context_bits) <= cfg.context_k
+    assert all(0 <= b < 3072 for b in res_long.symbol_bits)
+    assert all(3072 <= b < 6144 for b in res_long.semantic_bits)
+    assert all(6144 <= b < 8192 for b in res_long.context_bits)
+    assert res_long.symbol_bits == res_sym_only.symbol_bits
+
+
+def test_flyhash_preserves_semantic_locality_and_determinism() -> None:
+    enc1 = SDREncoder()
+    enc2 = SDREncoder()
+
+    s1 = enc1.encode_semantic("Der Auth-Service läuft auf dem Produktiv-Cluster und prüft Tokens")
+    s1_repeat = enc2.encode_semantic("Der Auth-Service läuft auf dem Produktiv-Cluster und prüft Tokens")
+    assert np.array_equal(s1, s1_repeat)
+
+    s_similar = enc1.encode_semantic("Der Auth-Service läuft auf dem Cluster zur Token-Prüfung")
+    s_unrelated = enc1.encode_semantic("Rezept für schokoladigen Kuchen mit frischen Erdbeeren")
+
+    overlap_sim = len(set(s1.tolist()) & set(s_similar.tolist()))
+    overlap_unrel = len(set(s1.tolist()) & set(s_unrelated.tolist()))
+    assert overlap_sim > overlap_unrel
+
+
+def test_context_separates_yesterday_vs_today_and_handles_partial_inputs() -> None:
+    enc = SDREncoder()
+
+    ctx_day1 = ContextMetadata(timestamp=1796587200, location="prod/eu", session_id="s1", agent_id="hermes")
+    ctx_day2 = ContextMetadata(timestamp=1796673600, location="prod/eu", session_id="s1", agent_id="hermes")
+
+    r1 = enc.encode(
+        text="Auth-Service läuft auf port:8080",
+        triples=[SemanticTriple(subject="Auth-Service", predicate="uses_port", object="8080")],
+        context=ctx_day1,
+    )
+    r2 = enc.encode(
+        text="Auth-Service läuft auf port:8080",
+        triples=[SemanticTriple(subject="Auth-Service", predicate="uses_port", object="8080")],
+        context=ctx_day2,
+    )
+
+    assert r1.symbol_bits == r2.symbol_bits
+    assert r1.semantic_bits == r2.semantic_bits
+    assert r1.context_bits != r2.context_bits
+
+    partial = enc.encode(symbols=["port:9443"])
+    assert len(partial.symbol_bits) > 0
+    assert partial.semantic_bits == ()
+    assert partial.context_bits == ()
+''',
+    "tests/test_inverted_index_benchmark.py": r'''
+from __future__ import annotations
+
+import gc
+import statistics
+import time
+
+import numpy as np
+
+from synapse_cls.config import SynapseConfig
+from synapse_cls.core.index import InvertedSDRIndex
+from synapse_cls.core.sdr import SDREncoder
+from synapse_cls.models import ContextMetadata, RecordType
+
+
+def test_index_crud_and_exact_equivalence_to_naive_scan() -> None:
+    cfg = SynapseConfig(min_candidate_overlap=2)
+    index = InvertedSDRIndex(cfg)
+    rng = np.random.default_rng(12345)
+
+    ground_truth: dict[tuple[RecordType, str], set[int]] = {}
+    for i in range(250):
+        rtype = RecordType.EPISODIC if i % 2 == 0 else RecordType.SEMANTIC
+        rid = f"rec_{i}"
+        bits = rng.choice(cfg.total_bits, size=48, replace=False)
+        index.add(rtype, rid, bits)
+        ground_truth[(rtype, rid)] = {int(b) for b in bits}
+
+    index.add(RecordType.EPISODIC, "rec_0", [10, 20, 30, 40])
+    ground_truth[(RecordType.EPISODIC, "rec_0")] = {10, 20, 30, 40}
+    assert index.get_active_bits(RecordType.EPISODIC, "rec_0") == (10, 20, 30, 40)
+    assert index.remove(RecordType.SEMANTIC, "rec_1") is True
+    del ground_truth[(RecordType.SEMANTIC, "rec_1")]
+    assert index.remove(RecordType.SEMANTIC, "rec_1") is False
+    assert len(index) == 249
+
+    query_bits = [10, 20, 30, 40, *rng.choice(cfg.total_bits, size=20, replace=False).tolist()]
+    q_set = set(query_bits)
+
+    results = index.query(query_bits, top_k=10, min_overlap=2)
+    assert results[0].record_id == "rec_0"
+    assert results[0].raw_overlap == 4
+
+    expected_best = max(
+        ground_truth.items(),
+        key=lambda kv: (
+            cfg.symbol_weight * sum(1 for b in (kv[1] & q_set) if b < cfg.semantic_start)
+            + cfg.semantic_weight * sum(1 for b in (kv[1] & q_set) if cfg.semantic_start <= b < cfg.context_start)
+            + cfg.context_weight * sum(1 for b in (kv[1] & q_set) if b >= cfg.context_start)
+        ),
+    )
+    assert (results[0].record_type, results[0].record_id) == expected_best[0]
+
+    sem_only = index.query(query_bits, top_k=10, min_overlap=2, record_type=RecordType.SEMANTIC)
+    assert all(cand.record_type == RecordType.SEMANTIC for cand in sem_only)
+
+
+def test_sub_2ms_benchmark_at_100k_entries() -> None:
+    cfg = SynapseConfig()
+    index = InvertedSDRIndex(cfg)
+    encoder = SDREncoder(cfg)
+
+    n_entries = 100_000
+    rng = np.random.default_rng(20261207)
+
+    sym_mat = rng.integers(0, cfg.semantic_start, size=(n_entries, cfg.symbol_k), dtype=np.uint16)
+    sem_mat = rng.integers(cfg.semantic_start, cfg.context_start, size=(n_entries, cfg.semantic_k), dtype=np.uint16)
+    ctx_mat = rng.integers(cfg.context_start, cfg.total_bits, size=(n_entries, cfg.context_k), dtype=np.uint16)
+    all_mat = np.hstack([sym_mat, sem_mat, ctx_mat])
+
+    entries = [(RecordType.EPISODIC, f"ep_{i}", all_mat[i]) for i in range(n_entries)]
+    loaded = index.bulk_load(entries)
+    assert loaded == n_entries
+
+    target_sdr = encoder.encode(
+        text="Auth-Service läuft Produktiv auf port:9443 im EU-Cluster",
+        symbols=["port:9443", "service:auth-service"],
+        context=ContextMetadata(timestamp=1796673600, location="prod/eu", agent_id="hermes"),
+    )
+    index.add(RecordType.EPISODIC, "ep_target_auth", target_sdr.active_bits)
+    assert len(index) == n_entries + 1
+
+    query_sdr = encoder.encode(text="Wo läuft der Auth-Service?", symbols=["port:9443"])
+    warm = index.query(query_sdr.active_bits, top_k=10, min_overlap=4)
+    assert warm[0].record_id == "ep_target_auth"
+
+    gc.collect()
+    latencies_ms: list[float] = []
+    for _ in range(50):
+        t0 = time.perf_counter()
+        res = index.query(query_sdr.active_bits, top_k=10, min_overlap=4)
+        t1 = time.perf_counter()
+        latencies_ms.append((t1 - t0) * 1000.0)
+        assert res[0].record_id == "ep_target_auth"
+
+    median_ms = statistics.median(latencies_ms)
+    p95_ms = float(np.percentile(latencies_ms, 95))
+    assert median_ms < 2.0, f"Median zu langsam: {median_ms:.3f} ms"
+    assert p95_ms < 2.0, f"p95 zu langsam: {p95_ms:.3f} ms"
+''',
+}
+
+
+def main() -> None:
+    for rel_path, content in FILES.items():
+        target = BASE_DIR / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content.lstrip("\n"), encoding="utf-8")
+        print(f"Geschrieben: {target}")
+
+
+if __name__ == "__main__":
+    main()

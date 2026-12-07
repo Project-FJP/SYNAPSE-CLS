@@ -13,6 +13,11 @@ coverage/
 .DS_Store
 *.log
 
+# Packaging & Tests
+*.spec
+.pytest_cache/
+
 # Secrets
 .env*
 !.env.example
+

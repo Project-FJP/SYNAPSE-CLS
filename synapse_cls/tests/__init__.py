@@ -1,0 +1,1 @@
+# Testpaket für SYNAPSE-CLS

@@ -8,12 +8,17 @@ import math
 import time
 from typing import Any
 
+from inverted_index import InvertedSDRIndex
+
 # ---------------------------------------------------------------------------
-# Globale SDR- und Architektur-Konstanten (SYNAPSE-CLS v2.1)
+# Globale SDR- und Architektur-Konstanten (SYNAPSE-CLS v3.0)
 # ---------------------------------------------------------------------------
-CONTENT_DIM = 6144
+SYMBOLIC_DIM = 3072
+SEMANTIC_OFFSET = 3072
+SEMANTIC_DIM = 3072
+CONTENT_DIM = SYMBOLIC_DIM + SEMANTIC_DIM  # 6144
 CONTEXT_DIM = 2048
-TOTAL_DIM = CONTENT_DIM + CONTEXT_DIM  # 8192
+TOTAL_DIM = CONTENT_DIM + CONTEXT_DIM      # 8192
 DG_DIM = 16384
 
 
@@ -39,6 +44,31 @@ class SDR:
         if not self.weights and self.indices:
             self.weights = {idx: 1.0 for idx in self.indices}
 
+    @property
+    def active_indices(self) -> frozenset[int]:
+        return self.indices
+
+    @property
+    def dimension(self) -> int:
+        return self.dim
+
+
+SparseDistributedVector = SDR
+
+
+def k_wta_select(
+    scores: dict[int, float],
+    k: int = 32,
+    dimension: int = TOTAL_DIM,
+) -> SDR:
+    """Wählt per k-Winner-Take-All die Top-k aktivsten Bits normiert aus."""
+    if not scores or k <= 0:
+        return SDR(indices=frozenset(), dim=dimension, weights={})
+    top = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
+    max_val = max(v for _, v in top) or 1.0
+    weights = {idx: round(val / max_val, 6) for idx, val in top}
+    return SDR(indices=frozenset(weights.keys()), dim=dimension, weights=weights)
+
 
 def _stable_hash_int(seed: str) -> int:
     digest = hashlib.blake2b(seed.encode("utf-8"), digest_size=8).digest()
@@ -52,10 +82,10 @@ def project_role_sdr(
     bits_per_symbol: int = 8,
     dim: int = TOTAL_DIM,
 ) -> SDR:
-    """Projiziert (role, value) konsistent in den Inhalts- oder Kontext-Teilraum."""
+    """Projiziert (role, value) konsistent in Symbol-[0..3071] oder Kontext-[6144..8191]-Subraum."""
     is_context = role in {"time", "place_anchor", "epoch"}
     start = CONTENT_DIM if is_context else 0
-    span = CONTEXT_DIM if is_context else CONTENT_DIM
+    span = CONTEXT_DIM if is_context else SYMBOLIC_DIM
 
     chosen: set[int] = set()
     attempt = 0
@@ -204,6 +234,8 @@ class RawSensoryFrame:
     place_label: str = "default_env"
     reward: float = 0.0
     source_trust_tier: SourceTrustTier = SourceTrustTier.TRUSTED_INTERNAL
+    semantic_sdr: SDR | None = None
+    raw_text: str | None = None
 
 
 @dataclass
@@ -306,6 +338,8 @@ class ReconstructedMemory:
     semantic_triples: list[SemanticTriple]
     warnings: list[str] = field(default_factory=list)
     source_trace_ids: list[str] = field(default_factory=list)
+    ca3_score: float = 0.0
+    reconstructed_gap_ratio: float = 0.0
 
     def to_llm_context(self) -> str:
         if not self.semantic_triples and not self.warnings:
@@ -381,13 +415,30 @@ class SensoryGatingAndEncoder:
             content_pairs.extend(
                 [("subject", tr.subject), ("predicate", tr.predicate), ("object", tr.object)]
             )
-        content_sdr = codebook.encode_pairs(content_pairs)
+        symbolic_sdr = codebook.encode_pairs(content_pairs)
+        if frame.semantic_sdr is not None and frame.semantic_sdr.indices:
+            weighted_semantic = SDR(
+                indices=frame.semantic_sdr.indices,
+                dim=TOTAL_DIM,
+                weights={
+                    idx: frame.semantic_sdr.weights.get(idx, 1.0) * 0.92
+                    for idx in frame.semantic_sdr.indices
+                },
+            )
+            content_sdr = superpose_sdrs([symbolic_sdr, weighted_semantic], dim=TOTAL_DIM)
+        else:
+            content_sdr = symbolic_sdr
         context_sdr = ctx_mgr.encode_context(codebook, frame.time_label, frame.place_label)
         composite_sdr = superpose_sdrs([content_sdr, context_sdr], dim=TOTAL_DIM)
 
         best_match = 0.0
         predicted_nodes: list[str] = []
-        for node_id, node in nsm.nodes.items():
+        if not len(nsm.prototype_index) and nsm.nodes:
+            nsm.rebuild_indexes()
+        for node_id, _, _ in nsm.prototype_index.query_candidates(content_sdr, min_overlap_bits=2, top_m=32):
+            node = nsm.nodes.get(node_id)
+            if node is None:
+                continue
             rec = sdr_recall_overlap(content_sdr, node.prototype_sdr)
             if 0.85 * rec >= node.activation_threshold:
                 predicted_nodes.append(node_id)
@@ -479,7 +530,21 @@ class HippocampalMemorySystem:
         self.index_entries: dict[str, HippocampalIndexEntry] = {}
         self.ca3_weights: dict[int, dict[int, float]] = {}
         self.ca3_pair_refcount: dict[tuple[int, int], int] = {}
+        self.ca3_index = InvertedSDRIndex()
+        self.composite_index = InvertedSDRIndex()
+        self.triple_sp_index: dict[tuple[str, str], set[str]] = {}
         self._trace_seq: int = 0
+
+    def rebuild_indexes(self) -> None:
+        self.ca3_index.clear()
+        self.composite_index.clear()
+        self.triple_sp_index.clear()
+        for tid, tr in self.traces.items():
+            self.composite_index.upsert(tid, tr.bound_composite_sdr)
+            for t in tr.semantic_triples:
+                self.triple_sp_index.setdefault((t.subject, t.predicate), set()).add(tid)
+        for idx_id, entry in self.index_entries.items():
+            self.ca3_index.upsert(idx_id, entry.ca3_attractor_sdr)
 
     def next_trace_id(self) -> str:
         self._trace_seq += 1
@@ -550,24 +615,35 @@ class HippocampalMemorySystem:
             for nbr, edge_w in self.ca3_weights.get(bit, {}).items():
                 spread_scores[nbr] = spread_scores.get(nbr, 0.0) + 0.05 * w * min(1.0, edge_w)
 
+        if not len(self.ca3_index) and self.index_entries:
+            self.rebuild_indexes()
+        candidates = self.ca3_index.query_candidates(cue_sdr, min_overlap_bits=1, top_m=48)
         best_entry: HippocampalIndexEntry | None = None
         best_score = 0.0
-        for entry in self.index_entries.values():
+        ctx_cue = SDR(
+            indices=frozenset(i for i in cue_sdr.indices if i >= CONTENT_DIM),
+            dim=TOTAL_DIM,
+            weights={i: cue_sdr.weights.get(i, 1.0) for i in cue_sdr.indices if i >= CONTENT_DIM},
+        )
+        for idx_id, _, _ in candidates:
+            entry = self.index_entries.get(idx_id)
+            if entry is None:
+                continue
             cue_rec = sdr_recall_overlap(cue_sdr, entry.ca3_attractor_sdr)
-            ctx_cue = SDR(
-                indices=frozenset(i for i in cue_sdr.indices if i >= CONTENT_DIM),
-                dim=TOTAL_DIM,
-                weights={i: cue_sdr.weights.get(i, 1.0) for i in cue_sdr.indices if i >= CONTENT_DIM},
-            )
             ctx_rec = sdr_recall_overlap(ctx_cue, entry.context_sdr) if ctx_cue.indices else 0.0
             spread_hit = sum(spread_scores.get(i, 0.0) for i in entry.ca3_attractor_sdr.indices)
             norm_spread = min(1.0, spread_hit / max(len(entry.ca3_attractor_sdr.indices), 1))
-            total = 0.65 * cue_rec + 0.25 * ctx_rec + 0.10 * norm_spread
+            if ctx_cue.indices:
+                total = 0.65 * cue_rec + 0.25 * ctx_rec + 0.10 * norm_spread
+            else:
+                total = 0.90 * cue_rec + 0.10 * norm_spread
             if total > best_score:
                 best_score = total
                 best_entry = entry
 
-        if best_score < min_score:
+        is_semantic_only = all(SEMANTIC_OFFSET <= i < CONTENT_DIM for i in cue_sdr.indices)
+        effective_min_score = min(min_score, 0.12) if is_semantic_only else min_score
+        if best_score < effective_min_score:
             return None, best_score
         return best_entry, best_score
 
@@ -578,6 +654,12 @@ class NeocorticalSemanticMemory:
     def __init__(self) -> None:
         self.nodes: dict[str, SemanticConceptNode] = {}
         self.edges: list[SemanticEdge] = []
+        self.prototype_index = InvertedSDRIndex()
+
+    def rebuild_indexes(self) -> None:
+        self.prototype_index.clear()
+        for node_id, node in self.nodes.items():
+            self.prototype_index.upsert(node_id, node.prototype_sdr)
 
     def validation_error(self) -> float:
         """Berechnet Rekonstruktionsfehler über gespeicherte Validierungs-Samples."""
@@ -689,15 +771,25 @@ def encode_episode(
         for t in frame.triples
     ]
 
-    # Konfliktprüfung gegen bereits gespeicherte Traces/Knoten auf gleichem (subject, predicate)
+    # Konfliktprüfung über O(1) triple_sp_index statt O(N)-Scan
     conflict_links: list[str] = []
+    seen_conflicts: set[str] = set()
     new_sp = {(t.subject, t.predicate): t.object for t in bound_triples}
-    for existing_id, existing_tr in hms.traces.items():
-        for et in existing_tr.semantic_triples:
-            if (et.subject, et.predicate) in new_sp and new_sp[(et.subject, et.predicate)] != et.object:
-                conflict_links.append(existing_id)
-                if trace_id not in existing_tr.metadata.conflict_links:
-                    existing_tr.metadata.conflict_links.append(trace_id)
+    for sp, new_obj in new_sp.items():
+        for existing_id in hms.triple_sp_index.get(sp, ()):
+            existing_tr = hms.traces.get(existing_id)
+            if existing_tr is None:
+                continue
+            for et in existing_tr.semantic_triples:
+                if (et.subject, et.predicate) == sp and et.object != new_obj:
+                    if existing_id not in seen_conflicts:
+                        seen_conflicts.add(existing_id)
+                        conflict_links.append(existing_id)
+                    if trace_id not in existing_tr.metadata.conflict_links:
+                        existing_tr.metadata.conflict_links.append(trace_id)
+                    break
+    for sp in new_sp:
+        hms.triple_sp_index.setdefault(sp, set()).add(trace_id)
 
     dg_sdr = hms.dg_pattern_separation(sensory_out.composite_sdr, unique_salt=trace_id)
     meta = MemoryMetadata(
@@ -715,9 +807,10 @@ def encode_episode(
         bound_composite_sdr=sensory_out.composite_sdr,
         semantic_triples=bound_triples,
         metadata=meta,
-        raw_summary_ref=f"raw://{trace_id}",
+        raw_summary_ref=frame.raw_text if frame.raw_text else f"raw://{trace_id}",
     )
     hms.traces[trace_id] = trace
+    hms.composite_index.upsert(trace_id, trace.bound_composite_sdr)
 
     index_id = f"idx_{trace_id}"
     entry = HippocampalIndexEntry(
@@ -733,6 +826,7 @@ def encode_episode(
 
     hms.index_entries[index_id] = entry
     hms._register_ca3_entry_weights(entry)
+    hms.ca3_index.upsert(index_id, entry.ca3_attractor_sdr)
     return trace, entry
 
 
@@ -762,10 +856,15 @@ def consolidate_and_replay(
         subj_key = tr.semantic_triples[0].subject if tr.semantic_triples else tr.trace_id
         node_id = f"node::{subj_key}::{tr.trace_id}"
 
-        # Bestehenden Knoten nur wiederverwenden, wenn Kontext/Zeitanker übereinstimmen oder kein Konflikt besteht
+        # Bestehenden Knoten per InvertedSDRIndex-Kandidatensuche statt O(N)-Scan finden
+        if not len(nsm.prototype_index) and nsm.nodes:
+            nsm.rebuild_indexes()
         target_node: SemanticConceptNode | None = None
-        for existing_node in nsm.nodes.values():
-            if sdr_overlap(tr.bound_composite_sdr, existing_node.prototype_sdr) >= 0.72:
+        for cand_nid, _, _ in nsm.prototype_index.query_candidates(
+            tr.bound_composite_sdr, min_overlap_bits=4, top_m=24
+        ):
+            existing_node = nsm.nodes.get(cand_nid)
+            if existing_node is not None and sdr_overlap(tr.bound_composite_sdr, existing_node.prototype_sdr) >= 0.72:
                 target_node = existing_node
                 break
 
@@ -789,6 +888,7 @@ def consolidate_and_replay(
             for new_t in tr.semantic_triples:
                 if (new_t.subject, new_t.predicate) not in existing_sp:
                     target_node.canonical_triples.append(new_t)
+        nsm.prototype_index.upsert(target_node.node_id, target_node.prototype_sdr)
 
         # Semantische Kanten + prozedurale Policy aus Tripeln ableiten
         for t in tr.semantic_triples:
@@ -823,11 +923,15 @@ def consolidate_and_replay(
     if delta > validation_tolerance:
         nsm.nodes = nsm_backup.nodes
         nsm.edges = nsm_backup.edges
+        nsm.prototype_index = nsm_backup.prototype_index
         bgpm.policies = bgpm_backup.policies
         hms.traces = hms_backup.traces
         hms.index_entries = hms_backup.index_entries
         hms.ca3_weights = hms_backup.ca3_weights
         hms.ca3_pair_refcount = hms_backup.ca3_pair_refcount
+        hms.ca3_index = hms_backup.ca3_index
+        hms.composite_index = hms_backup.composite_index
+        hms.triple_sp_index = hms_backup.triple_sp_index
         return ConsolidationReport(
             consolidated_count=0,
             rolled_back=True,
@@ -883,7 +987,26 @@ def retrieve_and_reconstruct(
         if matched_trace.metadata.conflict_links:
             warnings.append(f"Konflikt mit Episoden: {matched_trace.metadata.conflict_links}")
 
-    for node in nsm.nodes.values():
+    if not len(nsm.prototype_index) and nsm.nodes:
+        nsm.rebuild_indexes()
+    cand_ids: list[str] = []
+    seen_cand: set[str] = set()
+    for nid, _, _ in nsm.prototype_index.query_candidates(cue_sdr, min_overlap_bits=2, top_m=32):
+        if nid not in seen_cand:
+            seen_cand.add(nid)
+            cand_ids.append(nid)
+    if matched_trace is not None:
+        for nid, _, _ in nsm.prototype_index.query_candidates(
+            matched_trace.bound_composite_sdr, min_overlap_bits=2, top_m=32
+        ):
+            if nid not in seen_cand:
+                seen_cand.add(nid)
+                cand_ids.append(nid)
+
+    for nid in cand_ids:
+        node = nsm.nodes.get(nid)
+        if node is None:
+            continue
         sim = (
             sdr_overlap(matched_trace.bound_composite_sdr, node.prototype_sdr)
             if matched_trace is not None
@@ -928,13 +1051,60 @@ def retrieve_and_reconstruct(
             summary=f"recall:{len(collected_triples)}",
         )
 
+    gap_ratio = 0.0
+    if matched_trace is not None:
+        gap_ratio = round(max(0.0, min(1.0, 1.0 - ca3_score)) * 0.35, 3)
+    elif collected_triples:
+        gap_ratio = 0.65
+    else:
+        gap_ratio = 1.0
+
     return ReconstructedMemory(
         matched_trace_id=matched_trace.trace_id if matched_trace else None,
         confidence=conf,
         semantic_triples=collected_triples[:top_k],
         warnings=warnings,
         source_trace_ids=source_ids,
+        ca3_score=round(ca3_score, 4),
+        reconstructed_gap_ratio=gap_ratio,
     )
+
+
+def encode_natural_query(
+    text: str,
+    codebook: SymbolCodebook,
+    semantic_encoder: Any | None = None,
+    cues: list[tuple[str, str]] | None = None,
+    *,
+    time_label: str | None = None,
+    place_label: str | None = None,
+) -> SDR:
+    """Kombiniert FlyHash-Semantik-SDR [3072..6143] mit exakten Symbol- und Kontext-Cues."""
+    parts: list[SDR] = []
+
+    if semantic_encoder is not None and text.strip():
+        parts.append(semantic_encoder.encode_text(text))
+
+    cue_pairs: list[tuple[str, str]] = list(cues or [])
+    if time_label:
+        cue_pairs.append(("time", time_label))
+    if place_label:
+        cue_pairs.append(("place_anchor", place_label))
+
+    # Exakte bekannte Symbol-Werte aus dem Query-Text automatisch in [0..3071] mitaktivieren
+    lower_text = text.lower()
+    if lower_text:
+        for role, val in list(codebook.registry.keys()):
+            if role not in {"time", "place_anchor", "epoch"} and len(val) >= 3 and val.lower() in lower_text:
+                if (role, val) not in cue_pairs:
+                    cue_pairs.append((role, val))
+
+    if cue_pairs:
+        parts.append(codebook.encode_pairs(cue_pairs))
+
+    if not parts:
+        return SDR(indices=frozenset(), dim=TOTAL_DIM, weights={})
+    return superpose_sdrs(parts, dim=TOTAL_DIM)
 
 
 def update_plasticity(
@@ -979,6 +1149,9 @@ def update_plasticity(
     ctx_bits = {i: tr.bound_composite_sdr.weights.get(i, 1.0) for i in tr.bound_composite_sdr.indices if i >= CONTENT_DIM}
     ctx_sdr = SDR(indices=frozenset(ctx_bits.keys()), dim=TOTAL_DIM, weights=ctx_bits)
     tr.bound_composite_sdr = superpose_sdrs([new_content_sdr, ctx_sdr], dim=TOTAL_DIM)
+    hms.composite_index.upsert(trace_id, tr.bound_composite_sdr)
+    for sp in new_sp:
+        hms.triple_sp_index.setdefault(sp, set()).add(trace_id)
 
     # Refcounts sauber freigeben, bevor neue CA3-Gewichte registriert werden
     idx_id = f"idx_{trace_id}"
@@ -987,6 +1160,7 @@ def update_plasticity(
         hms._release_ca3_entry_weights(entry)
         entry.ca3_attractor_sdr = tr.bound_composite_sdr
         hms._register_ca3_entry_weights(entry)
+        hms.ca3_index.upsert(idx_id, entry.ca3_attractor_sdr)
 
     # Neokortex-Tripel synchronisieren
     for node in nsm.nodes.values():
@@ -997,6 +1171,7 @@ def update_plasticity(
                 if not (ct.source_trace_id == trace_id and (ct.subject, ct.predicate) in new_sp)
             ] + bound_new
             node.prototype_sdr = superpose_sdrs([node.prototype_sdr, tr.bound_composite_sdr], dim=TOTAL_DIM)
+            nsm.prototype_index.upsert(node.node_id, node.prototype_sdr)
 
     tr.metadata.labilized = False
     return tr
@@ -1022,12 +1197,22 @@ def execute_pruning_cycle(
         elif not tr.metadata.protection_flag and (now_ms - tr.metadata.last_accessed_ms) > max_age_ms and tr.metadata.salience < 0.3:
             to_prune.add(tid)
 
-    # 1. Hippocampus + CA3-Verkettung + Refcounts bereinigen
+    # 1. Hippocampus + CA3-Verkettung + Refcounts + Invertierte Indizes bereinigen
     for tid in sorted(to_prune):
-        hms.traces.pop(tid, None)
+        removed_tr = hms.traces.pop(tid, None)
+        hms.composite_index.remove(tid)
+        if removed_tr is not None:
+            for st in removed_tr.semantic_triples:
+                sp = (st.subject, st.predicate)
+                bucket = hms.triple_sp_index.get(sp)
+                if bucket is not None:
+                    bucket.discard(tid)
+                    if not bucket:
+                        hms.triple_sp_index.pop(sp, None)
         report.pruned_trace_ids.append(tid)
         idx_id = f"idx_{tid}"
         entry = hms.index_entries.pop(idx_id, None)
+        hms.ca3_index.remove(idx_id)
         if entry is not None:
             hms._release_ca3_entry_weights(entry)
             prev_id = entry.prev_sequence_index_id
@@ -1054,6 +1239,7 @@ def execute_pruning_cycle(
         ]
         if not node.supporting_trace_ids:
             del nsm.nodes[nid]
+            nsm.prototype_index.remove(nid)
             report.pruned_node_ids.append(nid)
 
     nsm.edges = [

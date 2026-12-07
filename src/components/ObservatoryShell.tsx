@@ -147,6 +147,11 @@ export function ObservatoryShell({
                     </button>
                   )}
                 </div>
+                {backend.mode === 'connected' && backend.semanticBackend && (
+                  <p className="font-mono text-[10px] text-verified truncate" title={backend.semanticBackend}>
+                    Encoder: {backend.semanticBackend}
+                  </p>
+                )}
               </div>
             )}
           </div>

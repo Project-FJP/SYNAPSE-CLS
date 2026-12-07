@@ -6,8 +6,21 @@ import {
   type SynapseObservatoryState,
 } from '../engine/synapseEngine';
 
+interface LiveRecallResult {
+  matchedTraceId: string | null;
+  confidence: number;
+  verified: boolean;
+  gapRatioPct: number;
+  summary: string;
+  sourceOrigin: string;
+  trustTier: number;
+  sequenceEpoch: string;
+  semanticBackend?: string;
+}
+
 interface RetrievalAuditProps {
   state: SynapseObservatoryState;
+  onRecallText?: (query: string) => Promise<LiveRecallResult | null>;
   onReconsolidate: (params: {
     traceId: string;
     subject: string;
@@ -18,7 +31,7 @@ interface RetrievalAuditProps {
   onNotify: (msg: string) => void;
 }
 
-export function RetrievalAudit({ state, onReconsolidate, onNotify }: RetrievalAuditProps) {
+export function RetrievalAudit({ state, onRecallText, onReconsolidate, onNotify }: RetrievalAuditProps) {
   const defaultEp = state.episodes[0];
   const [cueQuery, setCueQuery] = useState('Why did pressure drop in B2?');
   const [verified, setVerified] = useState(true);
@@ -48,7 +61,29 @@ export function RetrievalAudit({ state, onReconsolidate, onNotify }: RetrievalAu
     ok: null,
   });
 
-  function handleSimulateCompletion() {
+  async function handleSimulateCompletion() {
+    if (onRecallText) {
+      const live = await onRecallText(cueQuery);
+      if (live) {
+        setVerified(live.verified);
+        setConfidence(live.confidence);
+        setGapPct(live.gapRatioPct);
+        setAnswerText(live.summary);
+        setSourceOrigin(live.sourceOrigin);
+        setTrustTier(live.trustTier);
+        setSequenceEpoch(live.sequenceEpoch);
+        if (live.matchedTraceId) {
+          setReconTraceId(live.matchedTraceId);
+        }
+        onNotify(
+          live.semanticBackend
+            ? `CA3 + FlyHash (${live.semanticBackend}) retrieved`
+            : 'Live CA3 pattern completion retrieved'
+        );
+        return;
+      }
+    }
+
     const res = recallEpisodeByCue(state, cueQuery);
     setVerified(res.verified);
     setConfidence(res.confidence);

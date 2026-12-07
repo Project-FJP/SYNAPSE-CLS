@@ -4,3 +4,5 @@ mcp
 pydantic
 httpx
 psutil
+# Optional local dense embeddings (offline CPU):
+# fastembed
