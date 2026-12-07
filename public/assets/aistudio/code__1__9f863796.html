@@ -1,0 +1,684 @@
+<!DOCTYPE html><html lang="en" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SYNAPSE-CLS — Retrieval &amp; Source Audit</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#06B6D4',
+        'on-primary': '#001F26',
+        'primary-container': '#003640',
+        'on-primary-container': '#ACEDFF',
+        'verified': '#10B981',
+        'on-verified': '#002113',
+        'verified-container': '#003824',
+        'on-verified-container': '#6FFBBE',
+        'probable': '#F59E0B',
+        'on-probable': '#2A1700',
+        'probable-container': '#472A00',
+        'on-probable-container': '#FFDDB8',
+        'quarantined': '#F43F5E',
+        'on-quarantined': '#40000D',
+        'quarantined-container': '#67001B',
+        'on-quarantined-container': '#FFDADB',
+        'surface': '#0B0F17',
+        'surface-container-low': '#101622',
+        'surface-container': '#141B29',
+        'surface-container-high': '#1E293B',
+        'on-surface': '#F1F5F9',
+        'on-surface-variant': '#94A3B8',
+        'outline': '#334155',
+        'outline-variant': '#1E293B',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '6px',
+        'md': '8px',
+        'lg': '10px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '20px',
+        '2xl': '24px',
+        '3xl': '32px',
+      },
+      fontFamily: {
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['24px', { lineHeight: '32px', letterSpacing: '-0.02em', fontWeight: '600' }],
+        'headline-md': ['18px', { lineHeight: '24px', letterSpacing: '-0.015em', fontWeight: '600' }],
+        'title-md': ['14px', { lineHeight: '20px', letterSpacing: '-0.01em', fontWeight: '600' }],
+        'body-md': ['13px', { lineHeight: '20px', letterSpacing: '0em', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0em', fontWeight: '400' }],
+        'label-lg': ['13px', { lineHeight: '18px', letterSpacing: '0em', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.02em', fontWeight: '500' }],
+        'mono-lg': ['22px', { lineHeight: '28px', letterSpacing: '-0.02em', fontWeight: '600' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0em', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.01em', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'panel-enter': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'panel-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'cubic-bezier(0.2, 0, 0, 1)',
+        'panel-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary-container selection:text-on-primary-container">
+
+  <div class="min-h-[1024px] flex bg-surface" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- Persistent Left Navigation Sidebar (240px) -->
+    <aside class="w-[240px] shrink-0 min-h-[1024px] bg-surface-container-low border-r border-outline-variant flex flex-col justify-between p-lg" data-stitch-vh="min-h-[1024px]===min-h-screen">
+      <div class="flex flex-col gap-2xl">
+        <!-- App Logo & Status Pill -->
+        <div class="flex flex-col gap-sm pb-lg border-b border-outline-variant">
+          <div class="flex items-center gap-sm">
+            <div class="w-7 h-7 rounded bg-primary-container border border-primary flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">hub</span>
+            </div>
+            <span class="font-mono text-mono-md font-semibold tracking-tight text-on-surface" data-design-text-token="mono-md">SYNAPSE-CLS</span>
+          </div>
+          <span id="server-status-badge" data-component-id="badge-online" data-component-type="badge" data-component-variant="success" role="status" class="inline-flex items-center gap-xs px-sm py-xs rounded-full bg-verified-container border border-verified text-on-verified-container w-fit">
+            <span id="server-status-dot" class="w-1.5 h-1.5 rounded-full bg-verified shrink-0" aria-hidden="true"></span>
+            <span id="server-status-text" class="font-mono text-mono-sm tabular-nums" data-design-text-token="mono-sm">ONLINE · 14ms Latency</span>
+          </span>
+        </div>
+
+        <!-- Primary Navigation -->
+        <nav aria-label="Primary Navigation" class="flex flex-col gap-xs">
+          <a href="../cognitive-overview/CognitiveOverview.html" class="flex items-center gap-sm px-sm py-sm rounded border border-transparent text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">neurology</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Cognitive Overview</span>
+          </a>
+
+          <a href="RetrievalAudit.html" aria-current="page" class="flex items-center gap-sm px-sm py-sm rounded bg-surface-container border border-outline text-on-surface transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] text-primary shrink-0" aria-hidden="true">manage_search</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Retrieval &amp; Source Audit</span>
+          </a>
+
+          <a href="../consolidation-pruning/ConsolidationPruning.html" class="flex items-center gap-sm px-sm py-sm rounded border border-transparent text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">compress</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Consolidation &amp; Pruning</span>
+          </a>
+
+          <a href="../connected-agents/ConnectedAgents.html" class="flex items-center gap-sm px-sm py-sm rounded border border-transparent text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">lan</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Connected AI Agents (MCP)</span>
+          </a>
+
+          <a href="../trace-simulator/TraceSimulator.html" class="flex items-center gap-sm px-sm py-sm rounded border border-transparent text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">timeline</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Trace Simulator</span>
+          </a>
+        </nav>
+      </div>
+
+      <!-- Bottom Widget: Hardware Tier Gauge -->
+      <section aria-label="Hardware Tier Allocation" class="bg-surface border border-outline-variant rounded-md p-md flex flex-col gap-md">
+        <div class="flex items-center justify-between">
+          <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Hardware Tier</span>
+          <span class="font-mono text-mono-sm text-primary" data-design-text-token="mono-sm">L40S-NODE</span>
+        </div>
+
+        <div class="flex flex-col gap-sm">
+          <!-- VRAM -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">VRAM</span>
+              <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">11.2 / 16 GB</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+              <div class="h-full bg-primary rounded-full" style="width: 70%;"></div>
+            </div>
+          </div>
+
+          <!-- RAM -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">RAM</span>
+              <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">38 / 64 GB</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+              <div class="h-full bg-verified rounded-full" style="width: 59.4%;"></div>
+            </div>
+          </div>
+
+          <!-- NVMe -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">NVMe</span>
+              <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">210 / 500 GB</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+              <div class="h-full bg-on-surface-variant rounded-full" style="width: 42%;"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Observatory Content -->
+    <div class="flex-1 min-w-0 flex flex-col">
+
+      <!-- Top Header Bar (identical shell) -->
+      <header class="px-xl py-lg border-b border-outline-variant bg-surface flex items-center justify-between gap-md">
+        <div class="flex items-center gap-md min-w-0">
+          <h1 class="font-title text-title-md text-on-surface whitespace-nowrap" data-design-text-token="title-md">Retrieval &amp; Source Audit</h1>
+
+          <!-- Mode Toggle Badge -->
+          <button id="ach-mode-toggle" type="button" data-component-id="badge-encoding" data-component-type="badge" data-component-variant="status" class="shrink-0 inline-flex items-center gap-xs px-md py-xs rounded-full bg-primary-container border border-primary text-on-primary-container transition-colors duration-state-change ease-state-change hover:bg-surface-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary cursor-pointer" title="Click to toggle Acetylcholine Encoding / Retrieval mode">
+            <span id="ach-mode-dot" class="w-1.5 h-1.5 rounded-full bg-primary shrink-0" aria-hidden="true"></span>
+            <span id="ach-mode-label" class="font-mono text-mono-sm tabular-nums whitespace-nowrap" data-design-text-token="mono-sm">Acetylcholine Mode: Encoding (0.88)</span>
+          </button>
+        </div>
+
+        <div class="flex items-center gap-sm shrink-0">
+          <span id="action-toast" class="hidden font-mono text-mono-sm text-verified px-sm py-xs rounded bg-verified-container border border-verified whitespace-nowrap" data-design-text-token="mono-sm"></span>
+
+          <!-- Run Sleep Replay Cycle (outline) -->
+          <button id="btn-sleep-replay" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="shrink-0 inline-flex items-center justify-center gap-sm px-md py-sm rounded bg-surface-container-low border border-outline-variant text-on-surface font-label text-label-lg whitespace-nowrap transition-colors duration-state-change ease-state-change hover:bg-surface-container hover:border-outline focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+            <span class="material-symbols-outlined text-[16px] text-primary shrink-0" aria-hidden="true">bedtime</span>
+            <span data-design-text-token="label-lg">Run Sleep Replay Cycle</span>
+          </button>
+
+          <!-- Execute Safe Pruning (primary cyan) -->
+          <button id="btn-safe-pruning" data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="shrink-0 inline-flex items-center justify-center gap-sm px-md py-sm rounded bg-primary text-on-primary font-label text-label-lg whitespace-nowrap transition-colors duration-state-change ease-state-change hover:bg-on-primary-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">auto_fix_high</span>
+            <span data-design-text-token="label-lg">Execute Safe Pruning</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Workspace Body -->
+      <main class="flex-1 p-2xl flex flex-col gap-xl">
+
+        <!-- Top Search / Cue Bar -->
+        <section aria-label="Memory Cue Query" class="bg-surface-container-low border border-outline-variant rounded-md p-lg flex items-center gap-md">
+          <div class="flex items-center gap-sm shrink-0">
+            <span class="material-symbols-outlined text-[18px] text-primary" aria-hidden="true">psychology_alt</span>
+            <label for="cue-query-input" class="font-label text-label-sm uppercase text-on-surface-variant whitespace-nowrap" data-design-text-token="label-sm">Partial Cue</label>
+          </div>
+          <input id="cue-query-input" type="text" value="Why did pressure drop in B2?" class="flex-1 min-w-0 bg-surface border border-outline-variant rounded px-md py-sm font-mono text-mono-md text-on-surface placeholder:text-on-surface-variant focus:border-primary focus:ring-0" placeholder="Enter partial memory cue or sequence anchor...">
+          <button id="btn-simulate-completion" data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="shrink-0 inline-flex items-center justify-center gap-sm px-lg py-sm rounded bg-primary text-on-primary font-label text-label-lg whitespace-nowrap transition-colors duration-state-change ease-state-change hover:bg-on-primary-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">bolt</span>
+            <span data-design-text-token="label-lg">Simulate Pattern Completion</span>
+          </button>
+        </section>
+
+        <!-- Main 2-Column Workspace (55% / 45% split -> 6 of 11 / 5 of 11 cols) -->
+        <section aria-label="Pattern Completion and Source Lineage" class="grid grid-cols-11 gap-xl flex-1 items-stretch">
+
+          <!-- Left Panel (55%): Reconstructed Memory Output -->
+          <article class="col-span-6 bg-surface-container-low border border-outline-variant rounded-md p-xl flex flex-col justify-between gap-xl">
+            <div class="flex flex-col gap-lg">
+              <!-- Panel Header + Confidence Badge -->
+              <header class="flex items-center justify-between gap-md">
+                <div class="flex flex-col gap-xs">
+                  <h2 class="font-title text-title-md text-on-surface" data-design-text-token="title-md">Reconstructed Memory Output</h2>
+                  <span class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">CA3 Recall · 11.4ms</span>
+                </div>
+
+                <!-- Confidence Badge -->
+                <span id="confidence-badge" data-component-id="badge-verified" data-component-type="badge" data-component-variant="success" role="status" class="shrink-0 inline-flex items-center gap-xs px-md py-xs rounded-full bg-verified-container border border-verified text-on-verified-container">
+                  <span id="confidence-dot" class="w-1.5 h-1.5 rounded-full bg-verified shrink-0" aria-hidden="true"></span>
+                  <span id="confidence-label" class="font-mono text-mono-sm tabular-nums" data-design-text-token="mono-sm">VERIFIED · 0.91</span>
+                </span>
+              </header>
+
+              <!-- Retrieved Answer Text -->
+              <div class="bg-surface border border-outline-variant rounded-md p-lg flex flex-col gap-sm">
+                <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Retrieved Episodic Trace</span>
+                <p id="retrieved-answer" class="font-body text-body-md text-on-surface text-pretty leading-relaxed" data-design-text-token="body-md">
+                  Coolant manifold pressure in datacenter_b2 dropped by 18.4 kPa at epoch seq_412 due to primary bypass valve V-14 cavitation during peak rack thermal load. Telemetry from sensor_b2_pressure confirms automated fail-over stabilized loop pressure within 4.2 seconds without thermal throttling.
+                </p>
+              </div>
+
+              <!-- Labilize & Reconsolidate Drawer (POST /api/reconsolidate) -->
+              <section aria-label="Labilize and Reconsolidate Trace" class="bg-surface border border-outline-variant rounded-md p-md flex flex-col gap-sm">
+                <header class="flex items-center justify-between gap-sm">
+                  <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Labilize &amp; Reconsolidate</span>
+                  <span id="reconsolidate-status" class="font-mono text-mono-sm text-primary tabular-nums" data-design-text-token="mono-sm">POST /api/reconsolidate</span>
+                </header>
+                <div class="grid grid-cols-4 gap-xs">
+                  <input id="recon-trace-id" type="text" value="tr_seq_412" aria-label="Trace ID" class="bg-surface-container-low border border-outline-variant rounded px-sm py-xs font-mono text-mono-sm text-on-surface focus:border-primary focus:ring-0" placeholder="trace_id">
+                  <input id="recon-subject" type="text" value="valve_v14" aria-label="Subject" class="bg-surface-container-low border border-outline-variant rounded px-sm py-xs font-mono text-mono-sm text-on-surface focus:border-primary focus:ring-0" placeholder="subject">
+                  <input id="recon-predicate" type="text" value="pressure_state" aria-label="Predicate" class="bg-surface-container-low border border-outline-variant rounded px-sm py-xs font-mono text-mono-sm text-on-surface focus:border-primary focus:ring-0" placeholder="predicate">
+                  <input id="recon-object" type="text" value="stabilized_v2" aria-label="Object" class="bg-surface-container-low border border-outline-variant rounded px-sm py-xs font-mono text-mono-sm text-on-surface focus:border-primary focus:ring-0" placeholder="object">
+                </div>
+                <div class="flex items-center justify-between gap-sm">
+                  <label class="inline-flex items-center gap-xs font-mono text-mono-sm text-on-surface-variant cursor-pointer">
+                    <input id="recon-trusted" type="checkbox" checked class="rounded bg-surface-container-low border-outline-variant text-primary focus:ring-0">
+                    <span data-design-text-token="mono-sm">trusted_internal</span>
+                  </label>
+                  <button id="btn-reconsolidate" type="button" class="inline-flex items-center gap-xs px-md py-xs rounded bg-primary-container border border-primary text-on-primary-container font-mono text-mono-sm hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+                    <span class="material-symbols-outlined text-[14px]" aria-hidden="true">sync_lock</span>
+                    <span data-design-text-token="mono-sm">Reconsolidate Trace</span>
+                  </button>
+                </div>
+              </section>
+
+              <!-- Reconstructed Gap Ratio Bar -->
+              <div class="flex flex-col gap-sm">
+                <div class="flex items-center justify-between gap-sm">
+                  <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Reconstructed Gap Ratio</span>
+                  <span id="gap-ratio-text" class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">8% semantic prior vs 92% episodic trace</span>
+                </div>
+                <div class="w-full h-2.5 rounded-full bg-surface-container-high overflow-hidden flex">
+                  <div id="gap-bar-prior" class="h-full bg-probable" style="width: 8%;"></div>
+                  <div id="gap-bar-episodic" class="h-full bg-verified" style="width: 92%;"></div>
+                </div>
+                <div class="flex items-center justify-between">
+                  <span class="inline-flex items-center gap-xs font-mono text-mono-sm text-probable" data-design-text-token="mono-sm">
+                    <span class="w-2 h-2 rounded-sm bg-probable" aria-hidden="true"></span>Semantic Prior (8%)
+                  </span>
+                  <span class="inline-flex items-center gap-xs font-mono text-mono-sm text-verified" data-design-text-token="mono-sm">
+                    <span class="w-2 h-2 rounded-sm bg-verified" aria-hidden="true"></span>Episodic Trace (92%)
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Interactive 64-bit SDR Visual Bit-Grid -->
+            <section aria-label="64-bit Sparse Distributed Representation" class="bg-surface border border-outline-variant rounded-md p-lg flex flex-col gap-md">
+              <header class="flex items-center justify-between gap-md">
+                <div class="flex flex-col gap-xs">
+                  <h3 class="font-title text-title-md text-on-surface" data-design-text-token="title-md">64-Bit SDR Activation Grid</h3>
+                  <span id="sdr-bit-inspector" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">Hover or click any bit cell to inspect Cue vs CA3 state</span>
+                </div>
+                <div class="flex items-center gap-md shrink-0">
+                  <span class="inline-flex items-center gap-xs font-mono text-mono-sm text-primary" data-design-text-token="mono-sm">
+                    <span class="w-2.5 h-2.5 rounded-sm bg-primary" aria-hidden="true"></span>Cue Bits
+                  </span>
+                  <span class="inline-flex items-center gap-xs font-mono text-mono-sm text-verified" data-design-text-token="mono-sm">
+                    <span class="w-2.5 h-2.5 rounded-sm bg-verified" aria-hidden="true"></span>Completed CA3
+                  </span>
+                </div>
+              </header>
+
+              <!-- 64-bit Grid (16 cols x 4 rows) -->
+              <div id="sdr-grid" class="grid grid-cols-16 gap-xs" style="grid-template-columns: repeat(16, minmax(0, 1fr));">
+                <!-- Populated & interactive via inline script -->
+              </div>
+            </section>
+          </article>
+
+          <!-- Right Panel (45%): Source-Monitoring & Conflict Lineage -->
+          <article class="col-span-5 bg-surface-container-low border border-outline-variant rounded-md p-xl flex flex-col justify-between gap-xl">
+            <div class="flex flex-col gap-lg">
+              <header class="flex items-center justify-between gap-sm">
+                <h2 class="font-title text-title-md text-on-surface" data-design-text-token="title-md">Source-Monitoring &amp; Conflict Lineage</h2>
+                <span class="font-mono text-mono-sm text-verified" data-design-text-token="mono-sm">ATTESTED</span>
+              </header>
+
+              <!-- Cryptographic SHA-256 Hash -->
+              <div class="bg-surface border border-outline-variant rounded-md p-lg flex flex-col gap-sm">
+                <div class="flex items-center justify-between gap-sm">
+                  <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Immutable SHA-256 Digest</span>
+                  <button id="btn-copy-hash" type="button" class="inline-flex items-center gap-xs font-mono text-mono-sm text-primary hover:text-on-primary-container transition-colors duration-state-change ease-state-change">
+                    <span class="material-symbols-outlined text-[14px]" aria-hidden="true">content_copy</span>
+                    <span data-design-text-token="mono-sm">Copy</span>
+                  </button>
+                </div>
+                <p id="sha-hash-value" class="font-mono text-mono-sm text-on-surface break-all tabular-nums" data-design-text-token="mono-sm">
+                  9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+                </p>
+              </div>
+
+              <!-- Lineage Metadata Table -->
+              <div class="bg-surface border border-outline-variant rounded-md divide-y divide-outline-variant">
+                <div class="px-lg py-md flex items-center justify-between gap-md">
+                  <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Source Origin</span>
+                  <span id="source-origin-value" class="font-mono text-mono-sm text-on-surface" data-design-text-token="mono-sm">sensor_b2_pressure</span>
+                </div>
+                <div class="px-lg py-md flex items-center justify-between gap-md">
+                  <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Trust Tier</span>
+                  <span id="trust-tier-value" class="font-mono text-mono-sm text-verified tabular-nums" data-design-text-token="mono-sm">0.95 · Tier 1 Hardware</span>
+                </div>
+                <div class="px-lg py-md flex items-center justify-between gap-md">
+                  <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Sequence Epoch</span>
+                  <span id="sequence-epoch-value" class="font-mono text-mono-sm text-primary tabular-nums" data-design-text-token="mono-sm">loc:datacenter_b2:seq_412</span>
+                </div>
+                <div class="px-lg py-md flex items-center justify-between gap-md">
+                  <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Replay Consolidation</span>
+                  <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">2 cycles · 0 drift</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Warning Box: Blocked Misinformation / Conflict Quarantine -->
+            <section aria-label="Conflict Quarantine Alert" class="bg-quarantined-container border border-quarantined rounded-md p-lg flex flex-col gap-sm">
+              <header class="flex items-center justify-between gap-sm">
+                <div class="flex items-center gap-sm">
+                  <span class="material-symbols-outlined text-[18px] text-quarantined shrink-0" aria-hidden="true">gpp_maybe</span>
+                  <h3 class="font-title text-title-md text-on-quarantined-container" data-design-text-token="title-md">Conflict Link: external_chat_u99 quarantined</h3>
+                </div>
+                <span class="font-mono text-mono-sm text-on-quarantined-container shrink-0" data-design-text-token="mono-sm">BLOCKED</span>
+              </header>
+              <p class="font-body text-body-sm text-on-quarantined-container text-pretty" data-design-text-token="body-sm">
+                Unverified external assertion claimed manual maintenance shutdown at seq_412 (Trust Tier: 0.19). Rejected by source-monitoring gate due to cryptographic mismatch with sensor_b2_pressure.
+              </p>
+              <div class="flex items-center justify-between pt-xs border-t border-quarantined">
+                <span class="font-mono text-mono-sm text-on-quarantined-container tabular-nums" data-design-text-token="mono-sm">Policy: Strict-Attestation</span>
+                <span class="font-mono text-mono-sm text-on-quarantined-container tabular-nums" data-design-text-token="mono-sm">Delta: -0.76 trust</span>
+              </div>
+            </section>
+          </article>
+
+        </section>
+
+      </main>
+
+    </div>
+
+  </div>
+
+  <script>
+    (function () {
+      const API_BASE = 'http://127.0.0.1:8000';
+      const statusBadge = document.getElementById('server-status-badge');
+      const statusDot = document.getElementById('server-status-dot');
+      const statusText = document.getElementById('server-status-text');
+
+      function setStatus(online, latencyMs) {
+        if (online) {
+          statusBadge.className = 'inline-flex items-center gap-xs px-sm py-xs rounded-full bg-verified-container border border-verified text-on-verified-container w-fit';
+          statusDot.className = 'w-1.5 h-1.5 rounded-full bg-verified shrink-0';
+          statusText.textContent = `ONLINE · ${latencyMs}ms Latency`;
+        } else {
+          statusBadge.className = 'inline-flex items-center gap-xs px-sm py-xs rounded-full bg-probable-container border border-probable text-on-probable-container w-fit';
+          statusDot.className = 'w-1.5 h-1.5 rounded-full bg-probable shrink-0';
+          statusText.textContent = 'OFFLINE (Mock Fallback)';
+        }
+      }
+
+      async function pollBackend() {
+        const t0 = performance.now();
+        try {
+          const res = await fetch(`${API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
+          if (!res.ok) throw new Error('health');
+          const latency = Math.max(1, Math.round(performance.now() - t0));
+          setStatus(true, latency);
+          await fetch(`${API_BASE}/api/state`, { signal: AbortSignal.timeout(2000) });
+        } catch {
+          setStatus(false, 0);
+        }
+      }
+      pollBackend();
+      setInterval(pollBackend, 3000);
+
+      // 64-bit SDR Bit-Grid (0 = inactive, 1 = cue bit, 2 = completed CA3 bit)
+      const verifiedPattern = [
+        1,0,0,0, 2,0,0,0, 0,1,0,0, 0,0,2,0,
+        0,0,2,0, 0,0,0,1, 0,2,0,0, 1,0,0,0,
+        0,1,0,0, 0,0,2,0, 2,0,0,0, 0,0,1,0,
+        2,0,0,0, 0,1,0,0, 0,0,0,2, 0,2,0,0
+      ];
+
+      const uncertainPattern = [
+        1,0,0,0, 0,0,2,0, 0,1,0,0, 0,0,0,0,
+        0,0,0,0, 0,0,0,1, 0,2,0,0, 0,0,0,0,
+        0,1,0,0, 0,0,2,0, 0,0,0,0, 0,0,1,0,
+        2,0,0,0, 0,0,0,0, 0,0,0,2, 0,0,0,0
+      ];
+
+      const sdrGrid = document.getElementById('sdr-grid');
+      const sdrInspector = document.getElementById('sdr-bit-inspector');
+      let isVerifiedMode = true;
+
+      function renderSdrGrid(pattern) {
+        sdrGrid.innerHTML = '';
+        pattern.forEach((state, idx) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.setAttribute('aria-label', `Bit ${idx}`);
+          let cls = 'h-6 rounded-sm border transition-colors duration-state-change ease-state-change ';
+          let stateLabel = 'INACTIVE';
+          if (state === 1) {
+            cls += 'bg-primary border-primary';
+            stateLabel = 'CUE_ACTIVE';
+          } else if (state === 2) {
+            cls += 'bg-verified border-verified';
+            stateLabel = 'CA3_COMPLETED';
+          } else {
+            cls += 'bg-surface-container-low border-outline-variant hover:border-outline';
+          }
+          btn.className = cls;
+          const padded = String(idx).padStart(2, '0');
+          btn.addEventListener('mouseenter', () => {
+            sdrInspector.textContent = `bit[${padded}] · ${stateLabel}`;
+          });
+          btn.addEventListener('click', () => {
+            sdrInspector.textContent = `bit[${padded}] · ${stateLabel} (locked)`;
+          });
+          sdrGrid.appendChild(btn);
+        });
+      }
+
+      renderSdrGrid(verifiedPattern);
+
+      // Simulate Pattern Completion -> POST /api/recall with offline toggle fallback
+      const btnSim = document.getElementById('btn-simulate-completion');
+      const cueInput = document.getElementById('cue-query-input');
+      const badgeEl = document.getElementById('confidence-badge');
+      const dotEl = document.getElementById('confidence-dot');
+      const labelEl = document.getElementById('confidence-label');
+      const gapText = document.getElementById('gap-ratio-text');
+      const gapPrior = document.getElementById('gap-bar-prior');
+      const gapEpisodic = document.getElementById('gap-bar-episodic');
+      const answerEl = document.getElementById('retrieved-answer');
+
+      btnSim.addEventListener('click', async () => {
+        const cueText = (cueInput && cueInput.value.trim()) || 'Why did pressure drop in B2?';
+        try {
+          const res = await fetch(`${API_BASE}/api/recall`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cue_text: cueText, top_k: 5 }),
+            signal: AbortSignal.timeout(4000)
+          });
+          if (!res.ok) throw new Error('recall');
+          const data = await res.json();
+          const conf = typeof data.confidence === 'number' ? data.confidence : 0.91;
+          const isVerified = conf >= 0.75 || String(data.confidence_level || '').toUpperCase().includes('VERIFIED');
+          if (isVerified) {
+            badgeEl.className = 'shrink-0 inline-flex items-center gap-xs px-md py-xs rounded-full bg-verified-container border border-verified text-on-verified-container';
+            dotEl.className = 'w-1.5 h-1.5 rounded-full bg-verified shrink-0';
+            labelEl.textContent = `VERIFIED · ${conf.toFixed(2)}`;
+            renderSdrGrid(verifiedPattern);
+          } else {
+            badgeEl.className = 'shrink-0 inline-flex items-center gap-xs px-md py-xs rounded-full bg-probable-container border border-probable text-on-probable-container';
+            dotEl.className = 'w-1.5 h-1.5 rounded-full bg-probable shrink-0';
+            labelEl.textContent = `RECONSTRUCTED / UNCERTAIN · ${conf.toFixed(2)}`;
+            renderSdrGrid(uncertainPattern);
+          }
+          const gap = typeof data.reconstructed_gap_ratio === 'number'
+            ? Math.round(data.reconstructed_gap_ratio * 100)
+            : (isVerified ? 8 : 46);
+          const ep = Math.max(0, 100 - gap);
+          gapText.textContent = `${gap}% semantic prior vs ${ep}% episodic trace`;
+          gapPrior.style.width = `${gap}%`;
+          gapEpisodic.style.width = `${ep}%`;
+          if (data.summary || data.answer) {
+            answerEl.textContent = data.summary || data.answer;
+          } else if (Array.isArray(data.triples) && data.triples.length > 0) {
+            answerEl.textContent = data.triples.map((t) => `${t.subject} ${t.predicate} ${t.object}`).join(' · ');
+          }
+          if (data.trace_id) {
+            const reconId = document.getElementById('recon-trace-id');
+            if (reconId) reconId.value = data.trace_id;
+          }
+          if (data.source_origin) {
+            const srcEl = document.getElementById('source-origin-value');
+            if (srcEl) srcEl.textContent = data.source_origin;
+          }
+          if (data.place_anchor_id) {
+            const seqEl = document.getElementById('sequence-epoch-value');
+            if (seqEl) seqEl.textContent = data.place_anchor_id;
+          }
+          showToast('CA3 pattern completion retrieved');
+        } catch {
+          isVerifiedMode = !isVerifiedMode;
+          if (isVerifiedMode) {
+            badgeEl.className = 'shrink-0 inline-flex items-center gap-xs px-md py-xs rounded-full bg-verified-container border border-verified text-on-verified-container';
+            dotEl.className = 'w-1.5 h-1.5 rounded-full bg-verified shrink-0';
+            labelEl.textContent = 'VERIFIED · 0.91';
+            gapText.textContent = '8% semantic prior vs 92% episodic trace';
+            gapPrior.style.width = '8%';
+            gapEpisodic.style.width = '92%';
+            answerEl.textContent = 'Coolant manifold pressure in datacenter_b2 dropped by 18.4 kPa at epoch seq_412 due to primary bypass valve V-14 cavitation during peak rack thermal load. Telemetry from sensor_b2_pressure confirms automated fail-over stabilized loop pressure within 4.2 seconds without thermal throttling.';
+            renderSdrGrid(verifiedPattern);
+          } else {
+            badgeEl.className = 'shrink-0 inline-flex items-center gap-xs px-md py-xs rounded-full bg-probable-container border border-probable text-on-probable-container';
+            dotEl.className = 'w-1.5 h-1.5 rounded-full bg-probable shrink-0';
+            labelEl.textContent = 'RECONSTRUCTED / UNCERTAIN';
+            gapText.textContent = '46% semantic prior vs 54% episodic trace';
+            gapPrior.style.width = '46%';
+            gapEpisodic.style.width = '54%';
+            answerEl.textContent = 'Partial cue indicates pressure variance in datacenter_b2 near seq_412, reconstructed largely from neocortical thermal-loop priors. Direct episodic bit overlap is sparse; verify against raw hardware telemetry before acting.';
+            renderSdrGrid(uncertainPattern);
+          }
+        }
+      });
+
+      // Labilize & Reconsolidate -> POST /api/reconsolidate
+      const btnRecon = document.getElementById('btn-reconsolidate');
+      const reconStatus = document.getElementById('reconsolidate-status');
+      if (btnRecon) {
+        btnRecon.addEventListener('click', async () => {
+          const payload = {
+            trace_id: document.getElementById('recon-trace-id').value.trim(),
+            subject: document.getElementById('recon-subject').value.trim(),
+            predicate: document.getElementById('recon-predicate').value.trim(),
+            object: document.getElementById('recon-object').value.trim(),
+            trusted_internal: document.getElementById('recon-trusted').checked
+          };
+          try {
+            const res = await fetch(`${API_BASE}/api/reconsolidate`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+              signal: AbortSignal.timeout(4000)
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || 'reconsolidate');
+            reconStatus.textContent = `RECONSOLIDATED · ${data.trace_id || payload.trace_id}`;
+            reconStatus.className = 'font-mono text-mono-sm text-verified tabular-nums';
+            showToast(`Reconsolidated ${payload.trace_id}`);
+            pollBackend();
+          } catch {
+            if (payload.trusted_internal) {
+              reconStatus.textContent = `RECONSOLIDATED (Mock) · ${payload.trace_id}`;
+              reconStatus.className = 'font-mono text-mono-sm text-verified tabular-nums';
+              showToast(`Reconsolidated ${payload.trace_id} (mock)`);
+            } else {
+              reconStatus.textContent = 'BLOCKED · trusted_internal=false (Mock)';
+              reconStatus.className = 'font-mono text-mono-sm text-quarantined tabular-nums';
+              showToast('Untrusted reconsolidation blocked (mock)');
+            }
+          }
+        });
+      }
+
+      // Acetylcholine Mode Toggle (shared shell interaction)
+      let encodingMode = true;
+      const achToggle = document.getElementById('ach-mode-toggle');
+      const achLabel = document.getElementById('ach-mode-label');
+      achToggle.addEventListener('click', () => {
+        encodingMode = !encodingMode;
+        achLabel.textContent = encodingMode
+          ? 'Acetylcholine Mode: Encoding (0.88)'
+          : 'Acetylcholine Mode: Retrieval (0.24)';
+      });
+
+      // Header Action Feedback
+      const toast = document.getElementById('action-toast');
+      function showToast(msg) {
+        toast.textContent = msg;
+        toast.classList.remove('hidden');
+        setTimeout(() => toast.classList.add('hidden'), 3000);
+      }
+
+      document.getElementById('btn-sleep-replay').addEventListener('click', async () => {
+        try {
+          const res = await fetch(`${API_BASE}/api/sleep`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+            signal: AbortSignal.timeout(4000)
+          });
+          if (!res.ok) throw new Error('sleep');
+          const data = await res.json();
+          showToast(`Sleep replay complete · consolidated ${data.consolidated_count ?? data.replayed ?? 'OK'}`);
+        } catch {
+          showToast('Replay cycle queued · 128 traces (mock)');
+        }
+      });
+      document.getElementById('btn-safe-pruning').addEventListener('click', async () => {
+        try {
+          const res = await fetch(`${API_BASE}/api/prune`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+            signal: AbortSignal.timeout(4000)
+          });
+          if (!res.ok) throw new Error('prune');
+          const d = await res.json();
+          if (d.aborted_by_guard) {
+            showToast(`Prune aborted by guard: ${d.abort_reason || 'safety threshold'}`);
+          } else {
+            const count = (d.pruned_index_ids || []).length + (d.pruned_edge_ids || []).length;
+            showToast(`Safe pruning complete · ${count} items pruned (Δerr ${(d.validation_error_delta ?? 0).toFixed(3)})`);
+          }
+          pollBackend();
+        } catch {
+          showToast('Safe pruning complete · 14 stale edges (mock)');
+        }
+      });
+      document.getElementById('btn-copy-hash').addEventListener('click', () => {
+        showToast('SHA-256 digest copied');
+      });
+    })();
+  </script>
+
+
+</body></html>

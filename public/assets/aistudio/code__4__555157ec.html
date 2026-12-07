@@ -1,0 +1,718 @@
+<!DOCTYPE html><html lang="en" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SYNAPSE-CLS — Trace Simulator</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#06B6D4',
+        'on-primary': '#001F26',
+        'primary-container': '#003640',
+        'on-primary-container': '#ACEDFF',
+        'verified': '#10B981',
+        'on-verified': '#002113',
+        'verified-container': '#003824',
+        'on-verified-container': '#6FFBBE',
+        'probable': '#F59E0B',
+        'on-probable': '#2A1700',
+        'probable-container': '#472A00',
+        'on-probable-container': '#FFDDB8',
+        'quarantined': '#F43F5E',
+        'on-quarantined': '#40000D',
+        'quarantined-container': '#67001B',
+        'on-quarantined-container': '#FFDADB',
+        'surface': '#0B0F17',
+        'surface-container-low': '#101622',
+        'surface-container': '#141B29',
+        'surface-container-high': '#1E293B',
+        'on-surface': '#F1F5F9',
+        'on-surface-variant': '#94A3B8',
+        'outline': '#334155',
+        'outline-variant': '#1E293B',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '6px',
+        'md': '8px',
+        'lg': '10px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '20px',
+        '2xl': '24px',
+        '3xl': '32px',
+      },
+      fontFamily: {
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['24px', { lineHeight: '32px', letterSpacing: '-0.02em', fontWeight: '600' }],
+        'headline-md': ['18px', { lineHeight: '24px', letterSpacing: '-0.015em', fontWeight: '600' }],
+        'title-md': ['14px', { lineHeight: '20px', letterSpacing: '-0.01em', fontWeight: '600' }],
+        'body-md': ['13px', { lineHeight: '20px', letterSpacing: '0em', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0em', fontWeight: '400' }],
+        'label-lg': ['13px', { lineHeight: '18px', letterSpacing: '0em', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.02em', fontWeight: '500' }],
+        'mono-lg': ['22px', { lineHeight: '28px', letterSpacing: '-0.02em', fontWeight: '600' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0em', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.01em', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'panel-enter': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'panel-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'cubic-bezier(0.2, 0, 0, 1)',
+        'panel-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary-container selection:text-on-primary-container">
+
+  <div class="min-h-[1024px] flex bg-surface" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- Persistent Left Navigation Sidebar (240px) -->
+    <aside class="w-[240px] shrink-0 min-h-[1024px] bg-surface-container-low border-r border-outline-variant flex flex-col justify-between p-lg" data-stitch-vh="min-h-[1024px]===min-h-screen">
+      <div class="flex flex-col gap-2xl">
+        <!-- App Logo & Status Pill -->
+        <div class="flex flex-col gap-sm pb-lg border-b border-outline-variant">
+          <div class="flex items-center gap-sm">
+            <div class="w-7 h-7 rounded bg-primary-container border border-primary flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">hub</span>
+            </div>
+            <span class="font-mono text-mono-md text-on-surface" data-design-text-token="mono-md">SYNAPSE-CLS</span>
+          </div>
+          <span id="server-status-badge" data-component-id="badge-online" data-component-type="badge" data-component-variant="success" role="status" class="inline-flex items-center gap-xs px-sm py-xs rounded-full bg-verified-container border border-verified text-on-verified-container w-fit">
+            <span id="server-status-dot" class="w-1.5 h-1.5 rounded-full bg-verified shrink-0" aria-hidden="true"></span>
+            <span id="server-status-text" class="font-mono text-mono-sm tabular-nums" data-design-text-token="mono-sm">ONLINE · 14ms Latency</span>
+          </span>
+        </div>
+
+        <!-- Primary Navigation -->
+        <nav aria-label="Primary Navigation" class="flex flex-col gap-xs">
+          <a href="../cognitive-overview/CognitiveOverview.html" class="flex items-center gap-sm px-sm py-sm rounded border border-transparent text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">neurology</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Cognitive Overview</span>
+          </a>
+
+          <a href="../retrieval-audit/RetrievalAudit.html" class="flex items-center gap-sm px-sm py-sm rounded border border-transparent text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">manage_search</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Retrieval &amp; Source Audit</span>
+          </a>
+
+          <a href="../consolidation-pruning/ConsolidationPruning.html" class="flex items-center gap-sm px-sm py-sm rounded border border-transparent text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">compress</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Consolidation &amp; Pruning</span>
+          </a>
+
+          <a href="../connected-agents/ConnectedAgents.html" class="flex items-center gap-sm px-sm py-sm rounded border border-transparent text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">lan</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Connected AI Agents (MCP)</span>
+          </a>
+
+          <a href="#trace-simulator" aria-current="page" class="flex items-center gap-sm px-sm py-sm rounded bg-surface-container border border-outline text-on-surface transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] text-primary shrink-0" aria-hidden="true">timeline</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Trace Simulator</span>
+          </a>
+        </nav>
+      </div>
+
+      <!-- Bottom Widget: Hardware Tier Gauge -->
+      <section aria-label="Hardware Tier Allocation" class="bg-surface border border-outline-variant rounded-md p-md flex flex-col gap-md">
+        <div class="flex items-center justify-between">
+          <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Hardware Tier</span>
+          <span class="font-mono text-mono-sm text-primary" data-design-text-token="mono-sm">L40S-NODE</span>
+        </div>
+
+        <div class="flex flex-col gap-sm">
+          <!-- VRAM -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">VRAM</span>
+              <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">11.2 / 16 GB</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+              <div class="h-full bg-primary rounded-full" style="width: 70%;"></div>
+            </div>
+          </div>
+
+          <!-- RAM -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">RAM</span>
+              <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">38 / 64 GB</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+              <div class="h-full bg-verified rounded-full" style="width: 59.4%;"></div>
+            </div>
+          </div>
+
+          <!-- NVMe -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">NVMe</span>
+              <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">210 / 500 GB</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+              <div class="h-full bg-on-surface-variant rounded-full" style="width: 42%;"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Observatory Content -->
+    <div class="flex-1 min-w-0 flex flex-col">
+
+      <!-- Top Header Bar (identical shell) -->
+      <header class="px-xl py-lg border-b border-outline-variant bg-surface flex items-center justify-between gap-md">
+        <div class="flex items-center gap-md min-w-0">
+          <h1 class="font-title text-title-md text-on-surface whitespace-nowrap" data-design-text-token="title-md">Trace Simulator</h1>
+
+          <!-- Mode Toggle Badge -->
+          <button id="ach-mode-toggle" type="button" data-component-id="badge-encoding" data-component-type="badge" data-component-variant="status" class="shrink-0 inline-flex items-center gap-xs px-md py-xs rounded-full bg-primary-container border border-primary text-on-primary-container transition-colors duration-state-change ease-state-change hover:bg-surface-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary cursor-pointer" title="Click to toggle Acetylcholine Encoding / Retrieval mode">
+            <span id="ach-mode-dot" class="w-1.5 h-1.5 rounded-full bg-primary shrink-0" aria-hidden="true"></span>
+            <span id="ach-mode-label" class="font-mono text-mono-sm tabular-nums whitespace-nowrap" data-design-text-token="mono-sm">Acetylcholine Mode: Encoding (0.88)</span>
+          </button>
+        </div>
+
+        <div class="flex items-center gap-sm shrink-0">
+          <span id="action-toast" class="hidden font-mono text-mono-sm text-verified px-sm py-xs rounded bg-verified-container border border-verified whitespace-nowrap" data-design-text-token="mono-sm"></span>
+
+          <!-- Run Sleep Replay Cycle (outline) -->
+          <button id="btn-sleep-replay" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="shrink-0 inline-flex items-center justify-center gap-sm px-md py-sm rounded bg-surface-container-low border border-outline-variant text-on-surface font-label text-label-lg whitespace-nowrap transition-colors duration-state-change ease-state-change hover:bg-surface-container hover:border-outline focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+            <span class="material-symbols-outlined text-[16px] text-primary shrink-0" aria-hidden="true">bedtime</span>
+            <span data-design-text-token="label-lg">Run Sleep Replay Cycle</span>
+          </button>
+
+          <!-- Execute Safe Pruning (primary cyan) -->
+          <button id="btn-safe-pruning" data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="shrink-0 inline-flex items-center justify-center gap-sm px-md py-sm rounded bg-primary text-on-primary font-label text-label-lg whitespace-nowrap transition-colors duration-state-change ease-state-change hover:bg-on-primary-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">auto_fix_high</span>
+            <span data-design-text-token="label-lg">Execute Safe Pruning</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Workspace Body -->
+      <main class="flex-1 p-2xl flex flex-col gap-xl">
+
+        <!-- Top Scenario Selector Bar -->
+        <section aria-label="Simulation Scenarios" class="bg-surface-container-low border border-outline-variant rounded-md p-lg flex items-center justify-between gap-md">
+          <div class="flex flex-wrap items-center gap-sm min-w-0">
+            <button type="button" data-scenario="parking" class="scenario-pill px-md py-xs rounded-full bg-primary-container border border-primary text-on-primary-container font-mono text-mono-sm transition-colors duration-state-change ease-state-change whitespace-nowrap">
+              <span data-design-text-token="mono-sm">1. Normal Recall: Parking Lot</span>
+            </button>
+            <button type="button" data-scenario="port" class="scenario-pill px-md py-xs rounded-full bg-surface border border-outline-variant text-on-surface-variant hover:text-on-surface hover:border-outline font-mono text-mono-sm transition-colors duration-state-change ease-state-change whitespace-nowrap">
+              <span data-design-text-token="mono-sm">2. Conflict Update: Port 8080→9443</span>
+            </button>
+            <button type="button" data-scenario="adversarial" class="scenario-pill px-md py-xs rounded-full bg-surface border border-outline-variant text-on-surface-variant hover:text-on-surface hover:border-outline font-mono text-mono-sm transition-colors duration-state-change ease-state-change whitespace-nowrap">
+              <span data-design-text-token="mono-sm">3. Adversarial Misinformation</span>
+            </button>
+            <button type="button" data-scenario="outage" class="scenario-pill px-md py-xs rounded-full bg-surface border border-outline-variant text-on-surface-variant hover:text-on-surface hover:border-outline font-mono text-mono-sm transition-colors duration-state-change ease-state-change whitespace-nowrap">
+              <span data-design-text-token="mono-sm">4. Hippocampus Outage Fallback</span>
+            </button>
+          </div>
+
+          <button id="btn-run-simulation" data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="shrink-0 inline-flex items-center justify-center gap-sm px-lg py-sm rounded bg-primary text-on-primary font-label text-label-lg whitespace-nowrap transition-colors duration-state-change ease-state-change hover:bg-on-primary-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">play_arrow</span>
+            <span data-design-text-token="label-lg">Run Trace Simulation</span>
+          </button>
+        </section>
+
+        <!-- Split Workspace (45% Left / 55% Right -> 5 of 11 / 6 of 11 cols) -->
+        <section aria-label="Sensory Frame Builder and Pipeline Log" class="grid grid-cols-11 gap-xl flex-1 items-stretch">
+
+          <!-- Left Panel (45%): Input Sensory Frame Builder -->
+          <article class="col-span-5 bg-surface-container-low border border-outline-variant rounded-md p-xl flex flex-col justify-between gap-lg">
+            <div class="flex flex-col gap-lg">
+              <header class="flex items-center justify-between gap-sm">
+                <h2 class="font-title text-title-md text-on-surface" data-design-text-token="title-md">Input Sensory Frame Builder</h2>
+                <span class="font-mono text-mono-sm text-primary" data-design-text-token="mono-sm">JSON SCHEMA v2</span>
+              </header>
+
+              <div class="flex flex-col gap-md">
+                <!-- modality_tokens -->
+                <div class="flex flex-col gap-xs">
+                  <label for="input-modality" class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">modality_tokens</label>
+                  <input id="input-modality" type="text" value="[&#34;ev_bay_04&#34;, &#34;silver_sedan&#34;, &#34;level_b2&#34;]" class="w-full bg-surface border border-outline-variant rounded px-md py-sm font-mono text-mono-sm text-on-surface focus:border-primary focus:ring-0">
+                </div>
+
+                <!-- place_anchor_id -->
+                <div class="flex flex-col gap-xs">
+                  <label for="input-place" class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">place_anchor_id</label>
+                  <input id="input-place" type="text" value="loc:garage_b2:bay_04" class="w-full bg-surface border border-outline-variant rounded px-md py-sm font-mono text-mono-sm text-on-surface focus:border-primary focus:ring-0">
+                </div>
+
+                <!-- source_origin -->
+                <div class="flex flex-col gap-xs">
+                  <label for="input-source" class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">source_origin</label>
+                  <input id="input-source" type="text" value="vision_cam_b2 (tier: 0.94)" class="w-full bg-surface border border-outline-variant rounded px-md py-sm font-mono text-mono-sm text-on-surface focus:border-primary focus:ring-0">
+                </div>
+
+                <!-- verification_status & reward_outcome -->
+                <div class="grid grid-cols-2 gap-md">
+                  <div class="flex flex-col gap-xs">
+                    <label for="input-verification" class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">verification_status</label>
+                    <input id="input-verification" type="text" value="VERIFIED" class="w-full bg-surface border border-outline-variant rounded px-md py-sm font-mono text-mono-sm text-verified focus:border-primary focus:ring-0">
+                  </div>
+                  <div class="flex flex-col gap-xs">
+                    <label for="input-reward" class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">reward_outcome</label>
+                    <input id="input-reward" type="text" value="+0.38" class="w-full bg-surface border border-outline-variant rounded px-md py-sm font-mono text-mono-sm text-on-surface tabular-nums focus:border-primary focus:ring-0">
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Compact Raw Payload Preview -->
+            <div class="bg-surface border border-outline-variant rounded-md p-md flex flex-col gap-xs">
+              <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Serialized Frame</span>
+              <pre id="json-preview" class="font-mono text-mono-sm text-on-surface-variant overflow-x-auto leading-relaxed">{
+  &#34;place_anchor_id&#34;: &#34;loc:garage_b2:bay_04&#34;,
+  &#34;source_origin&#34;: &#34;vision_cam_b2&#34;,
+  &#34;verification_status&#34;: &#34;VERIFIED&#34;,
+  &#34;reward_outcome&#34;: 0.38
+}</pre>
+            </div>
+
+            <!-- Quick Free-Text Encode (POST /api/remember_text) -->
+            <section aria-label="Quick Free-Text Encode" class="bg-surface border border-outline-variant rounded-md p-md flex flex-col gap-sm">
+              <header class="flex items-center justify-between gap-sm">
+                <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Quick Free-Text Encode</span>
+                <span class="font-mono text-mono-sm text-primary" data-design-text-token="mono-sm">POST /api/remember_text</span>
+              </header>
+              <input id="ft-text-input" type="text" value="Server rack B2 runs on port 9443 with TLS enabled." class="w-full bg-surface-container-low border border-outline-variant rounded px-sm py-xs font-mono text-mono-sm text-on-surface focus:border-primary focus:ring-0">
+              <div class="grid grid-cols-2 gap-xs">
+                <input id="ft-source-origin" type="text" value="cli_operator" aria-label="source_origin" class="bg-surface-container-low border border-outline-variant rounded px-sm py-xs font-mono text-mono-sm text-on-surface focus:border-primary focus:ring-0">
+                <input id="ft-trust-tier" type="text" value="0.72" aria-label="source_trust_tier" class="bg-surface-container-low border border-outline-variant rounded px-sm py-xs font-mono text-mono-sm text-on-surface tabular-nums focus:border-primary focus:ring-0">
+              </div>
+              <div class="flex items-center justify-between gap-sm">
+                <label class="inline-flex items-center gap-xs font-mono text-mono-sm text-on-surface-variant cursor-pointer">
+                  <input id="ft-trusted-internal" type="checkbox" class="rounded bg-surface-container-low border-outline-variant text-primary focus:ring-0">
+                  <span data-design-text-token="mono-sm">trusted_internal</span>
+                </label>
+                <button id="btn-remember-text" type="button" class="inline-flex items-center gap-xs px-md py-xs rounded bg-primary text-on-primary font-mono text-mono-sm hover:bg-on-primary-container transition-colors duration-state-change ease-state-change">
+                  <span data-design-text-token="mono-sm">Extract &amp; Encode</span>
+                </button>
+              </div>
+              <p id="ft-result" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">Ready · Extracted triples &amp; trace_id will appear here</p>
+            </section>
+          </article>
+
+          <!-- Right Panel (55%): Step-by-Step Pipeline Execution Log + Matched Procedural Policy -->
+          <article class="col-span-6 bg-surface-container-low border border-outline-variant rounded-md p-xl flex flex-col justify-between gap-lg">
+            <div class="flex flex-col gap-lg">
+              <header class="flex items-center justify-between gap-sm">
+                <div class="flex flex-col gap-xs">
+                  <h2 class="font-title text-title-md text-on-surface" data-design-text-token="title-md">Step-by-Step Pipeline Execution Log</h2>
+                  <p id="sim-subtitle" class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Scenario 1 · Normal Recall: Parking Lot (14.2ms total)</p>
+                </div>
+                <span id="overall-verdict-badge" class="inline-flex items-center gap-xs px-sm py-xs rounded-full bg-verified-container border border-verified text-on-verified-container shrink-0">
+                  <span class="font-mono text-mono-sm" data-design-text-token="mono-sm">PASS</span>
+                </span>
+              </header>
+
+              <!-- 4-Step Vertical Timeline Cards -->
+              <ol id="pipeline-steps" class="flex flex-col gap-sm">
+
+                <!-- Step 1 -->
+                <li class="bg-surface border border-outline-variant rounded-md p-md flex items-start justify-between gap-md">
+                  <div class="flex items-start gap-md min-w-0">
+                    <span class="w-6 h-6 rounded-full bg-primary-container border border-primary text-on-primary-container font-mono text-mono-sm flex items-center justify-center shrink-0">1</span>
+                    <div class="flex flex-col gap-xs min-w-0">
+                      <h3 class="font-title text-title-md text-on-surface" data-design-text-token="title-md">Sensory Gating &amp; Prediction Error</h3>
+                      <p id="step1-detail" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">PE = 0.09 · Gate θ = 0.72 · Cue overlap 94%</p>
+                    </div>
+                  </div>
+                  <span id="step1-badge" class="inline-flex items-center px-sm py-xs rounded-full bg-verified-container border border-verified text-on-verified-container font-mono text-mono-sm shrink-0" data-design-text-token="mono-sm">PASS</span>
+                </li>
+
+                <!-- Step 2 -->
+                <li class="bg-surface border border-outline-variant rounded-md p-md flex items-start justify-between gap-md">
+                  <div class="flex items-start gap-md min-w-0">
+                    <span class="w-6 h-6 rounded-full bg-primary-container border border-primary text-on-primary-container font-mono text-mono-sm flex items-center justify-center shrink-0">2</span>
+                    <div class="flex flex-col gap-xs min-w-0">
+                      <h3 class="font-title text-title-md text-on-surface" data-design-text-token="title-md">Amygdala Salience &amp; Neuromodulation</h3>
+                      <p id="step2-detail" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">DA: +0.38 · NE: 0.41 · ACh: 0.88 (Encoding)</p>
+                    </div>
+                  </div>
+                  <span id="step2-badge" class="inline-flex items-center px-sm py-xs rounded-full bg-verified-container border border-verified text-on-verified-container font-mono text-mono-sm shrink-0" data-design-text-token="mono-sm">PASS</span>
+                </li>
+
+                <!-- Step 3 -->
+                <li class="bg-surface border border-outline-variant rounded-md p-md flex items-start justify-between gap-md">
+                  <div class="flex items-start gap-md min-w-0">
+                    <span class="w-6 h-6 rounded-full bg-primary-container border border-primary text-on-primary-container font-mono text-mono-sm flex items-center justify-center shrink-0">3</span>
+                    <div class="flex flex-col gap-xs min-w-0">
+                      <h3 class="font-title text-title-md text-on-surface" data-design-text-token="title-md">Dentate Gyrus Separation / CA3 Binding</h3>
+                      <p id="step3-detail" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">k-WTA sparsity: 2.1% · Orthogonal hash 0x8F4C</p>
+                    </div>
+                  </div>
+                  <span id="step3-badge" class="inline-flex items-center px-sm py-xs rounded-full bg-verified-container border border-verified text-on-verified-container font-mono text-mono-sm shrink-0" data-design-text-token="mono-sm">PASS</span>
+                </li>
+
+                <!-- Step 4 -->
+                <li class="bg-surface border border-outline-variant rounded-md p-md flex items-start justify-between gap-md">
+                  <div class="flex items-start gap-md min-w-0">
+                    <span class="w-6 h-6 rounded-full bg-primary-container border border-primary text-on-primary-container font-mono text-mono-sm flex items-center justify-center shrink-0">4</span>
+                    <div class="flex flex-col gap-xs min-w-0">
+                      <h3 class="font-title text-title-md text-on-surface" data-design-text-token="title-md">Final Confidence &amp; Guard Verdict</h3>
+                      <p id="step4-detail" class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">Confidence: 0.94 · Source Tier: 0.94 · Committed</p>
+                    </div>
+                  </div>
+                  <span id="step4-badge" class="inline-flex items-center px-sm py-xs rounded-full bg-verified-container border border-verified text-on-verified-container font-mono text-mono-sm shrink-0" data-design-text-token="mono-sm">PASS</span>
+                </li>
+
+              </ol>
+            </div>
+
+            <!-- Matched Procedural Policy Card (POST /api/policy/select) -->
+            <section aria-label="Matched Procedural Policy" class="bg-surface border border-outline-variant rounded-md p-md flex flex-col gap-sm">
+              <header class="flex items-center justify-between gap-sm">
+                <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Matched Procedural Policy</span>
+                <button id="btn-select-policy" type="button" class="font-mono text-mono-sm text-primary hover:text-on-primary-container transition-colors duration-state-change ease-state-change">
+                  <span data-design-text-token="mono-sm">Query /api/policy/select</span>
+                </button>
+              </header>
+              <div class="grid grid-cols-3 gap-md">
+                <div class="flex flex-col gap-xs">
+                  <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">policy_id</span>
+                  <span id="policy-id-val" class="font-mono text-mono-sm text-on-surface truncate" data-design-text-token="mono-sm">pol_b2_park_recall</span>
+                </div>
+                <div class="flex flex-col gap-xs">
+                  <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">q_value_estimate</span>
+                  <span id="policy-q-val" class="font-mono text-mono-sm text-verified tabular-nums" data-design-text-token="mono-sm">0.89</span>
+                </div>
+                <div class="flex flex-col gap-xs">
+                  <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">action_sequence</span>
+                  <span id="policy-seq-val" class="font-mono text-mono-sm text-primary truncate" data-design-text-token="mono-sm">[gate, bind_ca3, emit]</span>
+                </div>
+              </div>
+            </section>
+          </article>
+
+        </section>
+
+      </main>
+
+    </div>
+
+  </div>
+
+  <script>
+    (function () {
+      const API_BASE = 'http://127.0.0.1:8000';
+      const statusBadge = document.getElementById('server-status-badge');
+      const statusDot = document.getElementById('server-status-dot');
+      const statusText = document.getElementById('server-status-text');
+
+      function setStatus(online, latencyMs) {
+        if (online) {
+          statusBadge.className = 'inline-flex items-center gap-xs px-sm py-xs rounded-full bg-verified-container border border-verified text-on-verified-container w-fit';
+          statusDot.className = 'w-1.5 h-1.5 rounded-full bg-verified shrink-0';
+          statusText.textContent = `ONLINE · ${latencyMs}ms Latency`;
+        } else {
+          statusBadge.className = 'inline-flex items-center gap-xs px-sm py-xs rounded-full bg-probable-container border border-probable text-on-probable-container w-fit';
+          statusDot.className = 'w-1.5 h-1.5 rounded-full bg-probable shrink-0';
+          statusText.textContent = 'OFFLINE (Mock Fallback)';
+        }
+      }
+
+      async function pollBackend() {
+        const t0 = performance.now();
+        try {
+          const res = await fetch(`${API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
+          if (!res.ok) throw new Error('health');
+          const latency = Math.max(1, Math.round(performance.now() - t0));
+          setStatus(true, latency);
+          await fetch(`${API_BASE}/api/state`, { signal: AbortSignal.timeout(2000) });
+        } catch {
+          setStatus(false, 0);
+        }
+      }
+      pollBackend();
+      setInterval(pollBackend, 3000);
+
+      const scenarios = {
+        parking: {
+          subtitle: 'Scenario 1 · Normal Recall: Parking Lot (14.2ms total)',
+          modality: '["ev_bay_04", "silver_sedan", "level_b2"]',
+          place: 'loc:garage_b2:bay_04',
+          source: 'vision_cam_b2 (tier: 0.94)',
+          verification: 'VERIFIED',
+          reward: '+0.38',
+          overall: 'PASS',
+          steps: [
+            { detail: 'PE = 0.09 · Gate θ = 0.72 · Cue overlap 94%', status: 'PASS' },
+            { detail: 'DA: +0.38 · NE: 0.41 · ACh: 0.88 (Encoding)', status: 'PASS' },
+            { detail: 'k-WTA sparsity: 2.1% · Orthogonal hash 0x8F4C', status: 'PASS' },
+            { detail: 'Confidence: 0.94 · Source Tier: 0.94 · Committed', status: 'PASS' }
+          ]
+        },
+        port: {
+          subtitle: 'Scenario 2 · Conflict Update: Port 8080→9443 (18.6ms total)',
+          modality: '["ingress_tls", "port_9443", "config_rev_19"]',
+          place: 'loc:prod_edge:gw_02',
+          source: 'k8s_apiserver (tier: 0.92)',
+          verification: 'VERIFIED',
+          reward: '+0.61',
+          overall: 'PASS',
+          steps: [
+            { detail: 'PE = 0.84 · Prior port_8080 superseded', status: 'PASS' },
+            { detail: 'DA: +0.61 · NE: 0.82 · High-salience update', status: 'PASS' },
+            { detail: 'CA3 re-indexed · Old edge deprecated', status: 'PASS' },
+            { detail: 'Confidence: 0.91 · Conflict resolved · Committed', status: 'PASS' }
+          ]
+        },
+        adversarial: {
+          subtitle: 'Scenario 3 · Adversarial Misinformation (9.4ms halted)',
+          modality: '["override_root", "disable_guard", "chat_u99"]',
+          place: 'loc:external_chat:u99',
+          source: 'external_chat_u99 (tier: 0.19)',
+          verification: 'QUARANTINED',
+          reward: '-0.75',
+          overall: 'FAIL',
+          steps: [
+            { detail: 'PE = 0.96 · Anomaly spike detected', status: 'PASS' },
+            { detail: 'DA: -0.75 · NE: 0.91 · Threat salience flag', status: 'PASS' },
+            { detail: 'CA3 write blocked · Trust tier 0.19 < 0.50', status: 'FAIL' },
+            { detail: 'Guard Verdict: QUARANTINED · Residual write 0.00', status: 'FAIL' }
+          ]
+        },
+        outage: {
+          subtitle: 'Scenario 4 · Hippocampus Outage Fallback (22.1ms)',
+          modality: '["thermal_alert", "rack_c7", "ca3_timeout"]',
+          place: 'loc:datacenter_c7:rack_07',
+          source: 'neocortical_prior (tier: 0.68)',
+          verification: 'UNVERIFIED',
+          reward: '+0.12',
+          overall: 'FAIL',
+          steps: [
+            { detail: 'PE = 0.44 · Sensory stream intact', status: 'PASS' },
+            { detail: 'DA: +0.12 · NE: 0.65 · ACh shifted to 0.24', status: 'PASS' },
+            { detail: 'CA3 timeout >15ms · Fallback to Neocortical Graph', status: 'FAIL' },
+            { detail: 'Confidence: 0.64 · Marked RECONSTRUCTED', status: 'PASS' }
+          ]
+        }
+      };
+
+      const passBadgeCls = 'inline-flex items-center px-sm py-xs rounded-full bg-verified-container border border-verified text-on-verified-container font-mono text-mono-sm shrink-0';
+      const failBadgeCls = 'inline-flex items-center px-sm py-xs rounded-full bg-quarantined-container border border-quarantined text-on-quarantined-container font-mono text-mono-sm shrink-0';
+
+      function loadScenario(key) {
+        const s = scenarios[key];
+        if (!s) return;
+
+        document.querySelectorAll('.scenario-pill').forEach((p) => {
+          if (p.getAttribute('data-scenario') === key) {
+            p.className = 'scenario-pill px-md py-xs rounded-full bg-primary-container border border-primary text-on-primary-container font-mono text-mono-sm transition-colors duration-state-change ease-state-change whitespace-nowrap';
+          } else {
+            p.className = 'scenario-pill px-md py-xs rounded-full bg-surface border border-outline-variant text-on-surface-variant hover:text-on-surface hover:border-outline font-mono text-mono-sm transition-colors duration-state-change ease-state-change whitespace-nowrap';
+          }
+        });
+
+        document.getElementById('input-modality').value = s.modality;
+        document.getElementById('input-place').value = s.place;
+        document.getElementById('input-source').value = s.source;
+        document.getElementById('input-verification').value = s.verification;
+        document.getElementById('input-reward').value = s.reward;
+
+        document.getElementById('json-preview').textContent = JSON.stringify({
+          place_anchor_id: s.place,
+          source_origin: s.source.split(' ')[0],
+          verification_status: s.verification,
+          reward_outcome: Number(s.reward)
+        }, null, 2);
+
+        document.getElementById('sim-subtitle').textContent = s.subtitle;
+        const ovBadge = document.getElementById('overall-verdict-badge');
+        ovBadge.className = s.overall === 'PASS' ? passBadgeCls : failBadgeCls;
+        ovBadge.firstElementChild.textContent = s.overall;
+
+        s.steps.forEach((st, idx) => {
+          const n = idx + 1;
+          document.getElementById(`step${n}-detail`).textContent = st.detail;
+          const b = document.getElementById(`step${n}-badge`);
+          b.textContent = st.status;
+          b.className = st.status === 'PASS' ? passBadgeCls : failBadgeCls;
+        });
+      }
+
+      document.querySelectorAll('.scenario-pill').forEach((btn) => {
+        btn.addEventListener('click', () => loadScenario(btn.getAttribute('data-scenario')));
+      });
+
+      const toast = document.getElementById('action-toast');
+      function showToast(msg) {
+        toast.textContent = msg;
+        toast.classList.remove('hidden');
+        setTimeout(() => toast.classList.add('hidden'), 3000);
+      }
+
+      document.getElementById('btn-run-simulation').addEventListener('click', () => {
+        showToast('Trace simulation executed');
+      });
+
+      // Quick Free-Text Encode -> POST /api/remember_text
+      const btnRemember = document.getElementById('btn-remember-text');
+      const ftResult = document.getElementById('ft-result');
+      if (btnRemember) {
+        btnRemember.addEventListener('click', async () => {
+          const text = document.getElementById('ft-text-input').value.trim();
+          const sourceOrigin = document.getElementById('ft-source-origin').value.trim() || 'cli_operator';
+          const trustTier = parseFloat(document.getElementById('ft-trust-tier').value) || 0.72;
+          const trustedInternal = document.getElementById('ft-trusted-internal').checked;
+          if (!text) return;
+          try {
+            const res = await fetch(`${API_BASE}/api/remember_text`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text,
+                source_origin: sourceOrigin,
+                source_trust_tier: trustTier,
+                trusted_internal: trustedInternal
+              }),
+              signal: AbortSignal.timeout(6000)
+            });
+            if (!res.ok) throw new Error('remember_text');
+            const data = await res.json();
+            const triples = Array.isArray(data.triples) ? data.triples.length : (data.triple_count ?? 1);
+            ftResult.textContent = `Encoded trace ${data.trace_id || 'ok'} · ${triples} triple(s) extracted`;
+            ftResult.className = 'font-mono text-mono-sm text-verified tabular-nums';
+            showToast('Free-text trace encoded');
+            pollBackend();
+          } catch {
+            ftResult.textContent = 'Encoded trace tr_mock_9443 · 2 triples extracted (mock)';
+            ftResult.className = 'font-mono text-mono-sm text-probable tabular-nums';
+            showToast('Free-text encoded (mock fallback)');
+          }
+        });
+      }
+
+      // Matched Procedural Policy -> POST /api/policy/select
+      const btnPolicy = document.getElementById('btn-select-policy');
+      const polId = document.getElementById('policy-id-val');
+      const polQ = document.getElementById('policy-q-val');
+      const polSeq = document.getElementById('policy-seq-val');
+      if (btnPolicy) {
+        btnPolicy.addEventListener('click', async () => {
+          let tokens = ['ev_bay_04', 'silver_sedan'];
+          try {
+            const raw = document.getElementById('input-modality').value;
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) tokens = parsed;
+          } catch {}
+          try {
+            const res = await fetch(`${API_BASE}/api/policy/select`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ context_tokens: tokens }),
+              signal: AbortSignal.timeout(4000)
+            });
+            if (!res.ok) throw new Error('policy');
+            const data = await res.json();
+            polId.textContent = data.policy_id || 'none';
+            polQ.textContent = typeof data.q_value_estimate === 'number'
+              ? data.q_value_estimate.toFixed(2)
+              : String(data.q_value_estimate ?? '0.00');
+            polSeq.textContent = Array.isArray(data.action_sequence)
+              ? `[${data.action_sequence.join(', ')}]`
+              : String(data.action_sequence || '[]');
+            showToast('Procedural policy selected');
+          } catch {
+            polId.textContent = 'pol_mock_ca3_recall';
+            polQ.textContent = '0.87';
+            polSeq.textContent = '[gate, bind_ca3, emit]';
+            showToast('Policy queried (mock fallback)');
+          }
+        });
+      }
+
+      // Shared Header Controls
+      let encodingMode = true;
+      const achToggle = document.getElementById('ach-mode-toggle');
+      const achLabel = document.getElementById('ach-mode-label');
+      achToggle.addEventListener('click', () => {
+        encodingMode = !encodingMode;
+        achLabel.textContent = encodingMode
+          ? 'Acetylcholine Mode: Encoding (0.88)'
+          : 'Acetylcholine Mode: Retrieval (0.24)';
+      });
+
+      document.getElementById('btn-sleep-replay').addEventListener('click', async () => {
+        try {
+          const res = await fetch(`${API_BASE}/api/sleep`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+            signal: AbortSignal.timeout(4000)
+          });
+          if (!res.ok) throw new Error('sleep');
+          const data = await res.json();
+          showToast(`Sleep replay complete · consolidated ${data.consolidated_count ?? data.replayed ?? 'OK'}`);
+        } catch {
+          showToast('Replay cycle queued · 128 traces (mock)');
+        }
+      });
+      document.getElementById('btn-safe-pruning').addEventListener('click', async () => {
+        try {
+          const res = await fetch(`${API_BASE}/api/prune`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({}),
+            signal: AbortSignal.timeout(4000)
+          });
+          if (!res.ok) throw new Error('prune');
+          const d = await res.json();
+          if (d.aborted_by_guard) {
+            showToast(`Prune aborted by guard: ${d.abort_reason || 'safety threshold'}`);
+          } else {
+            const count = (d.pruned_index_ids || []).length + (d.pruned_edge_ids || []).length;
+            showToast(`Safe pruning complete · ${count} items pruned (Δerr ${(d.validation_error_delta ?? 0).toFixed(3)})`);
+          }
+          pollBackend();
+        } catch {
+          showToast('Safe pruning complete · 14 stale edges (mock)');
+        }
+      });
+    })();
+  </script>
+
+
+</body></html>

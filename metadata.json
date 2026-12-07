@@ -1,0 +1,6 @@
+{
+  "name": "SYNAPSE-CLS Observatory",
+  "description": "Bio-inspired neural memory and continual learning observability console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

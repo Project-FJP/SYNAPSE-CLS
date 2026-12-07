@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pkl
+synapse_state.pkl*
+
+# Frontend / Node
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+
+# Secrets
+.env*
+!.env.example

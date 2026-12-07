@@ -1,0 +1,575 @@
+<!DOCTYPE html><html lang="en" class="dark"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SYNAPSE-CLS — Consolidation &amp; Pruning</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#06B6D4',
+        'on-primary': '#001F26',
+        'primary-container': '#003640',
+        'on-primary-container': '#ACEDFF',
+        'verified': '#10B981',
+        'on-verified': '#002113',
+        'verified-container': '#003824',
+        'on-verified-container': '#6FFBBE',
+        'probable': '#F59E0B',
+        'on-probable': '#2A1700',
+        'probable-container': '#472A00',
+        'on-probable-container': '#FFDDB8',
+        'quarantined': '#F43F5E',
+        'on-quarantined': '#40000D',
+        'quarantined-container': '#67001B',
+        'on-quarantined-container': '#FFDADB',
+        'surface': '#0B0F17',
+        'surface-container-low': '#101622',
+        'surface-container': '#141B29',
+        'surface-container-high': '#1E293B',
+        'on-surface': '#F1F5F9',
+        'on-surface-variant': '#94A3B8',
+        'outline': '#334155',
+        'outline-variant': '#1E293B',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '6px',
+        'md': '8px',
+        'lg': '10px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '20px',
+        '2xl': '24px',
+        '3xl': '32px',
+      },
+      fontFamily: {
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'headline-lg': ['24px', { lineHeight: '32px', letterSpacing: '-0.02em', fontWeight: '600' }],
+        'headline-md': ['18px', { lineHeight: '24px', letterSpacing: '-0.015em', fontWeight: '600' }],
+        'title-md': ['14px', { lineHeight: '20px', letterSpacing: '-0.01em', fontWeight: '600' }],
+        'body-md': ['13px', { lineHeight: '20px', letterSpacing: '0em', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0em', fontWeight: '400' }],
+        'label-lg': ['13px', { lineHeight: '18px', letterSpacing: '0em', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.02em', fontWeight: '500' }],
+        'mono-lg': ['22px', { lineHeight: '28px', letterSpacing: '-0.02em', fontWeight: '600' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0em', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.01em', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'panel-enter': '200ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'panel-enter': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'cubic-bezier(0.2, 0, 0, 1)',
+        'panel-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased selection:bg-primary-container selection:text-on-primary-container">
+
+  <div class="min-h-[1024px] flex bg-surface" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+    <!-- Persistent Left Navigation Sidebar (240px) -->
+    <aside class="w-[240px] shrink-0 min-h-[1024px] bg-surface-container-low border-r border-outline-variant flex flex-col justify-between p-lg" data-stitch-vh="min-h-[1024px]===min-h-screen">
+      <div class="flex flex-col gap-2xl">
+        <!-- App Logo & Status Pill -->
+        <div class="flex flex-col gap-sm pb-lg border-b border-outline-variant">
+          <div class="flex items-center gap-sm">
+            <div class="w-7 h-7 rounded bg-primary-container border border-primary flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">hub</span>
+            </div>
+            <span class="font-mono text-mono-md font-semibold tracking-tight text-on-surface" data-design-text-token="mono-md">SYNAPSE-CLS</span>
+          </div>
+          <span id="server-status-badge" data-component-id="badge-online" data-component-type="badge" data-component-variant="success" role="status" class="inline-flex items-center gap-xs px-sm py-xs rounded-full bg-verified-container border border-verified text-on-verified-container w-fit">
+            <span id="server-status-dot" class="w-1.5 h-1.5 rounded-full bg-verified shrink-0" aria-hidden="true"></span>
+            <span id="server-status-text" class="font-mono text-mono-sm tabular-nums" data-design-text-token="mono-sm">ONLINE · 14ms Latency</span>
+          </span>
+        </div>
+
+        <!-- Primary Navigation -->
+        <nav aria-label="Primary Navigation" class="flex flex-col gap-xs">
+          <a href="../cognitive-overview/CognitiveOverview.html" class="flex items-center gap-sm px-sm py-sm rounded border border-transparent text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">neurology</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Cognitive Overview</span>
+          </a>
+
+          <a href="../retrieval-audit/RetrievalAudit.html" class="flex items-center gap-sm px-sm py-sm rounded border border-transparent text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">manage_search</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Retrieval &amp; Source Audit</span>
+          </a>
+
+          <a href="ConsolidationPruning.html" aria-current="page" class="flex items-center gap-sm px-sm py-sm rounded bg-surface-container border border-outline text-on-surface transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] text-primary shrink-0" aria-hidden="true">compress</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Consolidation &amp; Pruning</span>
+          </a>
+
+          <a href="../connected-agents/ConnectedAgents.html" class="flex items-center gap-sm px-sm py-sm rounded border border-transparent text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">lan</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Connected AI Agents (MCP)</span>
+          </a>
+
+          <a href="../trace-simulator/TraceSimulator.html" class="flex items-center gap-sm px-sm py-sm rounded border border-transparent text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors duration-state-change ease-state-change">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">timeline</span>
+            <span class="font-body text-body-sm" data-design-text-token="body-sm">Trace Simulator</span>
+          </a>
+        </nav>
+      </div>
+
+      <!-- Bottom Widget: Hardware Tier Gauge -->
+      <section aria-label="Hardware Tier Allocation" class="bg-surface border border-outline-variant rounded-md p-md flex flex-col gap-md">
+        <div class="flex items-center justify-between">
+          <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Hardware Tier</span>
+          <span class="font-mono text-mono-sm text-primary" data-design-text-token="mono-sm">L40S-NODE</span>
+        </div>
+
+        <div class="flex flex-col gap-sm">
+          <!-- VRAM -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">VRAM</span>
+              <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">11.2 / 16 GB</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+              <div class="h-full bg-primary rounded-full" style="width: 70%;"></div>
+            </div>
+          </div>
+
+          <!-- RAM -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">RAM</span>
+              <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">38 / 64 GB</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+              <div class="h-full bg-verified rounded-full" style="width: 59.4%;"></div>
+            </div>
+          </div>
+
+          <!-- NVMe -->
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">NVMe</span>
+              <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">210 / 500 GB</span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-surface-container-high overflow-hidden">
+              <div class="h-full bg-on-surface-variant rounded-full" style="width: 42%;"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Observatory Content -->
+    <div class="flex-1 min-w-0 flex flex-col">
+
+      <!-- Top Header Bar (identical shell) -->
+      <header class="px-xl py-lg border-b border-outline-variant bg-surface flex items-center justify-between gap-md">
+        <div class="flex items-center gap-md min-w-0">
+          <h1 class="font-title text-title-md text-on-surface whitespace-nowrap" data-design-text-token="title-md">Consolidation &amp; Pruning</h1>
+
+          <!-- Mode Toggle Badge -->
+          <button id="ach-mode-toggle" type="button" data-component-id="badge-encoding" data-component-type="badge" data-component-variant="status" class="shrink-0 inline-flex items-center gap-xs px-md py-xs rounded-full bg-primary-container border border-primary text-on-primary-container transition-colors duration-state-change ease-state-change hover:bg-surface-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary cursor-pointer" title="Click to toggle Acetylcholine Encoding / Retrieval mode">
+            <span id="ach-mode-dot" class="w-1.5 h-1.5 rounded-full bg-primary shrink-0" aria-hidden="true"></span>
+            <span id="ach-mode-label" class="font-mono text-mono-sm tabular-nums whitespace-nowrap" data-design-text-token="mono-sm">Acetylcholine Mode: Encoding (0.88)</span>
+          </button>
+        </div>
+
+        <div class="flex items-center gap-sm shrink-0">
+          <span id="action-toast" class="hidden font-mono text-mono-sm text-verified px-sm py-xs rounded bg-verified-container border border-verified whitespace-nowrap" data-design-text-token="mono-sm"></span>
+
+          <!-- Run Sleep Replay Cycle (outline) -->
+          <button id="btn-sleep-replay" data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="shrink-0 inline-flex items-center justify-center gap-sm px-md py-sm rounded bg-surface-container-low border border-outline-variant text-on-surface font-label text-label-lg whitespace-nowrap transition-colors duration-state-change ease-state-change hover:bg-surface-container hover:border-outline focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+            <span class="material-symbols-outlined text-[16px] text-primary shrink-0" aria-hidden="true">bedtime</span>
+            <span data-design-text-token="label-lg">Run Sleep Replay Cycle</span>
+          </button>
+
+          <!-- Execute Safe Pruning (primary cyan) -->
+          <button id="btn-safe-pruning" data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="shrink-0 inline-flex items-center justify-center gap-sm px-md py-sm rounded bg-primary text-on-primary font-label text-label-lg whitespace-nowrap transition-colors duration-state-change ease-state-change hover:bg-on-primary-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary">
+            <span class="material-symbols-outlined text-[16px] shrink-0" aria-hidden="true">auto_fix_high</span>
+            <span data-design-text-token="label-lg">Execute Safe Pruning</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Workspace Body -->
+      <main class="flex-1 p-2xl flex flex-col gap-xl">
+
+        <!-- Top Control Banner: Offline "Sleep" Replay Scheduler -->
+        <section aria-label="Offline Sleep Replay Scheduler" class="bg-surface-container-low border border-outline-variant rounded-md px-xl py-lg flex items-center justify-between gap-lg">
+          <div class="flex items-center gap-md min-w-0">
+            <div class="w-8 h-8 rounded bg-primary-container border border-primary flex items-center justify-center shrink-0">
+              <span class="material-symbols-outlined text-[18px] text-primary" aria-hidden="true">schedule</span>
+            </div>
+            <div class="flex flex-col gap-xs min-w-0">
+              <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Offline “Sleep” Replay Scheduler</span>
+              <p class="font-mono text-mono-md text-on-surface tabular-nums" data-design-text-token="mono-md">
+                Next Macro-Cycle in 03:42h · Last Validation Error Delta: +0.012
+              </p>
+            </div>
+          </div>
+
+          <span data-component-id="badge-verified" data-component-type="badge" data-component-variant="success" role="status" class="shrink-0 inline-flex items-center gap-xs px-md py-xs rounded-full bg-verified-container border border-verified text-on-verified-container">
+            <span class="w-1.5 h-1.5 rounded-full bg-verified shrink-0" aria-hidden="true"></span>
+            <span class="font-mono text-mono-sm" data-design-text-token="mono-sm">PASS</span>
+          </span>
+        </section>
+
+        <!-- Split View (2 equal columns) -->
+        <section aria-label="Pruning Policy and Machine Unlearning" class="grid grid-cols-12 gap-xl flex-1 items-stretch">
+
+          <!-- Left Card: Retention Score & Pruning Policy -->
+          <article class="col-span-6 bg-surface-container-low border border-outline-variant rounded-md p-xl flex flex-col justify-between gap-xl">
+            <div class="flex flex-col gap-lg">
+              <header class="flex items-center justify-between gap-sm">
+                <div class="flex flex-col gap-xs">
+                  <h2 class="font-title text-title-md text-on-surface" data-design-text-token="title-md">Retention Score &amp; Pruning Policy</h2>
+                  <p class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Memory items plotted by retention score against prune threshold (0.28).</p>
+                </div>
+                <span class="font-mono text-mono-sm text-probable tabular-nums shrink-0" data-design-text-token="mono-sm">θ = 0.28</span>
+              </header>
+
+              <!-- Retention Score Distribution Histogram / Scatter Chart -->
+              <div class="bg-surface border border-outline-variant rounded-md p-lg flex flex-col gap-sm">
+                <div class="flex items-center justify-between">
+                  <span class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">Items / Retention Bin</span>
+                  <div class="flex items-center gap-md">
+                    <span class="inline-flex items-center gap-xs font-mono text-mono-sm text-probable" data-design-text-token="mono-sm">
+                      <span class="w-2 h-2 rounded-sm bg-probable" aria-hidden="true"></span>Prune (&lt;0.28)
+                    </span>
+                    <span class="inline-flex items-center gap-xs font-mono text-mono-sm text-primary" data-design-text-token="mono-sm">
+                      <span class="w-2 h-2 rounded-sm bg-primary" aria-hidden="true"></span>Retain (≥0.28)
+                    </span>
+                  </div>
+                </div>
+
+                <svg viewBox="0 0 480 150" class="w-full h-40 overflow-visible" role="img" aria-label="Retention score histogram with 0.28 prune threshold">
+                  <!-- Horizontal guide lines -->
+                  <line x1="0" y1="30" x2="480" y2="30" stroke="#1E293B" stroke-width="1"></line>
+                  <line x1="0" y1="75" x2="480" y2="75" stroke="#1E293B" stroke-width="1"></line>
+                  <line x1="0" y1="120" x2="480" y2="120" stroke="#334155" stroke-width="1"></line>
+
+                  <!-- Prune Candidate Bars (< 0.28) -->
+                  <rect x="12" y="96" width="24" height="24" rx="2" fill="#F59E0B" opacity="0.85"></rect>
+                  <rect x="44" y="82" width="24" height="38" rx="2" fill="#F59E0B" opacity="0.85"></rect>
+                  <rect x="76" y="70" width="24" height="50" rx="2" fill="#F59E0B" opacity="0.85"></rect>
+                  <rect x="108" y="88" width="24" height="32" rx="2" fill="#F59E0B" opacity="0.85"></rect>
+
+                  <!-- Retained Bars (>= 0.28) -->
+                  <rect x="148" y="64" width="24" height="56" rx="2" fill="#06B6D4" opacity="0.85"></rect>
+                  <rect x="180" y="52" width="24" height="68" rx="2" fill="#06B6D4" opacity="0.85"></rect>
+                  <rect x="212" y="42" width="24" height="78" rx="2" fill="#06B6D4" opacity="0.85"></rect>
+                  <rect x="244" y="28" width="24" height="92" rx="2" fill="#06B6D4" opacity="0.9"></rect>
+                  <rect x="276" y="20" width="24" height="100" rx="2" fill="#06B6D4" opacity="0.95"></rect>
+                  <rect x="308" y="34" width="24" height="86" rx="2" fill="#06B6D4" opacity="0.9"></rect>
+                  <rect x="340" y="48" width="24" height="72" rx="2" fill="#10B981" opacity="0.85"></rect>
+                  <rect x="372" y="58" width="24" height="62" rx="2" fill="#10B981" opacity="0.85"></rect>
+                  <rect x="404" y="72" width="24" height="48" rx="2" fill="#10B981" opacity="0.85"></rect>
+                  <rect x="436" y="86" width="24" height="34" rx="2" fill="#10B981" opacity="0.85"></rect>
+
+                  <!-- Prune Threshold Vertical Line at 0.28 -->
+                  <line x1="140" y1="8" x2="140" y2="128" stroke="#F43F5E" stroke-width="2" stroke-dasharray="4 3"></line>
+                  <rect x="108" y="0" width="64" height="18" rx="4" fill="#67001B" stroke="#F43F5E" stroke-width="1"></rect>
+                  <text x="140" y="12" text-anchor="middle" fill="#FFDADB" font-family="JetBrains Mono, monospace" font-size="10">0.28</text>
+                </svg>
+
+                <div class="flex items-center justify-between">
+                  <span class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">0.00</span>
+                  <span class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">0.50</span>
+                  <span class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">1.00</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Hard Guards Toggle List -->
+            <section aria-label="Pruning Hard Guards" class="flex flex-col gap-sm">
+              <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Hard Guards</span>
+
+              <div class="bg-surface border border-outline-variant rounded-md divide-y divide-outline-variant">
+                <!-- Guard 1 -->
+                <div class="px-lg py-md flex items-center justify-between gap-md">
+                  <div class="flex flex-col gap-xs">
+                    <span class="font-label text-label-lg text-on-surface" data-design-text-token="label-lg">Protect Safety-Critical Tags</span>
+                    <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Exempts Tier-1 sensor &amp; incident traces from decay</span>
+                  </div>
+                  <button type="button" role="switch" aria-checked="true" aria-label="Protect Safety-Critical Tags" class="guard-toggle w-10 h-5 rounded-full bg-primary p-xs flex items-center justify-end transition-colors duration-state-change ease-state-change shrink-0">
+                    <span class="w-3.5 h-3.5 rounded-full bg-on-primary"></span>
+                  </button>
+                </div>
+
+                <!-- Guard 2 -->
+                <div class="px-lg py-md flex items-center justify-between gap-md">
+                  <div class="flex flex-col gap-xs">
+                    <span class="font-label text-label-lg text-on-surface" data-design-text-token="label-lg">Rollback on &gt;4% Error Spike</span>
+                    <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Auto-restores pre-prune snapshot if recall RMSE spikes</span>
+                  </div>
+                  <button type="button" role="switch" aria-checked="true" aria-label="Rollback on &gt;4% Error Spike" class="guard-toggle w-10 h-5 rounded-full bg-primary p-xs flex items-center justify-end transition-colors duration-state-change ease-state-change shrink-0">
+                    <span class="w-3.5 h-3.5 rounded-full bg-on-primary"></span>
+                  </button>
+                </div>
+
+                <!-- Guard 3 -->
+                <div class="px-lg py-md flex items-center justify-between gap-md">
+                  <div class="flex flex-col gap-xs">
+                    <span class="font-label text-label-lg text-on-surface" data-design-text-token="label-lg">Topological Bridge Guard</span>
+                    <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Preserves articulation edges in Neocortical Graph</span>
+                  </div>
+                  <button type="button" role="switch" aria-checked="true" aria-label="Topological Bridge Guard" class="guard-toggle w-10 h-5 rounded-full bg-primary p-xs flex items-center justify-end transition-colors duration-state-change ease-state-change shrink-0">
+                    <span class="w-3.5 h-3.5 rounded-full bg-on-primary"></span>
+                  </button>
+                </div>
+              </div>
+            </section>
+          </article>
+
+          <!-- Right Card: GDPR / Machine Unlearning Console -->
+          <article class="col-span-6 bg-surface-container-low border border-outline-variant rounded-md p-xl flex flex-col justify-between gap-xl">
+            <div class="flex flex-col gap-lg">
+              <header class="flex items-center justify-between gap-sm">
+                <div class="flex flex-col gap-xs">
+                  <h2 class="font-title text-title-md text-on-surface" data-design-text-token="title-md">GDPR / Machine Unlearning Console</h2>
+                  <p class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Deterministic cascade removal across episodic &amp; neocortical stores.</p>
+                </div>
+                <span class="font-mono text-mono-sm text-quarantined shrink-0" data-design-text-token="mono-sm">IRREVERSIBLE</span>
+              </header>
+
+              <!-- Target Retention Tag Input -->
+              <div class="flex flex-col gap-xs">
+                <label for="unlearn-tag-input" class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Target Tag Selector</label>
+                <input id="unlearn-tag-input" type="text" value="retention_tag: pii_user42" class="w-full bg-surface border border-outline-variant rounded px-md py-sm font-mono text-mono-md text-on-surface focus:border-primary focus:ring-0">
+              </div>
+
+              <!-- Blast Radius Preview -->
+              <div class="flex flex-col gap-xs">
+                <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Affected Memory Blast Radius</span>
+                <div class="grid grid-cols-3 gap-md">
+                  <div class="bg-surface border border-outline-variant rounded-md p-md flex flex-col gap-xs">
+                    <span class="font-mono text-mono-lg text-on-surface tabular-nums" data-design-text-token="mono-lg">14</span>
+                    <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Episodes</span>
+                  </div>
+                  <div class="bg-surface border border-outline-variant rounded-md p-md flex flex-col gap-xs">
+                    <span class="font-mono text-mono-lg text-on-surface tabular-nums" data-design-text-token="mono-lg">38</span>
+                    <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Concept Nodes</span>
+                  </div>
+                  <div class="bg-surface border border-outline-variant rounded-md p-md flex flex-col gap-xs">
+                    <span class="font-mono text-mono-lg text-on-surface tabular-nums" data-design-text-token="mono-lg">112</span>
+                    <span class="font-body text-body-sm text-on-surface-variant" data-design-text-token="body-sm">Graph Edges</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Destructive Action Button -->
+              <button id="btn-cascade-purge" data-component-id="button-destructive" data-component-type="button" data-component-variant="destructive" type="button" class="w-full inline-flex items-center justify-center gap-sm px-lg py-md rounded bg-quarantined text-on-quarantined font-label text-label-lg transition-colors duration-state-change ease-state-change hover:bg-on-quarantined-container focus-visible:outline focus-visible:outline-2 focus-visible:outline-quarantined">
+                <span class="material-symbols-outlined text-[18px] shrink-0" aria-hidden="true">delete_forever</span>
+                <span data-design-text-token="label-lg">Cascade Purge &amp; Verify</span>
+              </button>
+            </div>
+
+            <!-- Audit Certificate Log -->
+            <section aria-label="Unlearning Audit Certificate Log" class="bg-surface border border-outline-variant rounded-md p-lg flex flex-col gap-md">
+              <header class="flex items-center justify-between gap-sm pb-sm border-b border-outline-variant">
+                <span class="font-label text-label-sm uppercase text-on-surface-variant" data-design-text-token="label-sm">Audit Certificate Log</span>
+                <span id="cert-status-badge" class="font-mono text-mono-sm text-verified tabular-nums" data-design-text-token="mono-sm">Residual Reconstructability = 0.00</span>
+              </header>
+              <ul id="cert-log-list" class="flex flex-col gap-sm">
+                <li class="flex items-center justify-between gap-sm">
+                  <span class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">02:14:09 UTC · pii_session_881</span>
+                  <span class="font-mono text-mono-sm text-verified tabular-nums" data-design-text-token="mono-sm">VERIFIED · 0.00</span>
+                </li>
+                <li class="flex items-center justify-between gap-sm">
+                  <span class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">00:48:33 UTC · pii_eu_109</span>
+                  <span class="font-mono text-mono-sm text-verified tabular-nums" data-design-text-token="mono-sm">VERIFIED · 0.00</span>
+                </li>
+              </ul>
+            </section>
+          </article>
+
+        </section>
+
+      </main>
+
+    </div>
+
+  </div>
+
+  <script>
+    (function () {
+      const API_BASE = 'http://127.0.0.1:8000';
+      const statusBadge = document.getElementById('server-status-badge');
+      const statusDot = document.getElementById('server-status-dot');
+      const statusText = document.getElementById('server-status-text');
+
+      function setStatus(online, latencyMs) {
+        if (online) {
+          statusBadge.className = 'inline-flex items-center gap-xs px-sm py-xs rounded-full bg-verified-container border border-verified text-on-verified-container w-fit';
+          statusDot.className = 'w-1.5 h-1.5 rounded-full bg-verified shrink-0';
+          statusText.textContent = `ONLINE · ${latencyMs}ms Latency`;
+        } else {
+          statusBadge.className = 'inline-flex items-center gap-xs px-sm py-xs rounded-full bg-probable-container border border-probable text-on-probable-container w-fit';
+          statusDot.className = 'w-1.5 h-1.5 rounded-full bg-probable shrink-0';
+          statusText.textContent = 'OFFLINE (Mock Fallback)';
+        }
+      }
+
+      async function pollBackend() {
+        const t0 = performance.now();
+        try {
+          const res = await fetch(`${API_BASE}/health`, { signal: AbortSignal.timeout(2000) });
+          if (!res.ok) throw new Error('health');
+          const latency = Math.max(1, Math.round(performance.now() - t0));
+          setStatus(true, latency);
+          await fetch(`${API_BASE}/api/state`, { signal: AbortSignal.timeout(2000) });
+        } catch {
+          setStatus(false, 0);
+        }
+      }
+      pollBackend();
+      setInterval(pollBackend, 3000);
+
+      // Guard Toggles
+      document.querySelectorAll('.guard-toggle').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const checked = btn.getAttribute('aria-checked') === 'true';
+          const next = !checked;
+          btn.setAttribute('aria-checked', String(next));
+          if (next) {
+            btn.classList.remove('bg-surface-container-high', 'justify-start');
+            btn.classList.add('bg-primary', 'justify-end');
+            btn.firstElementChild.classList.remove('bg-on-surface-variant');
+            btn.firstElementChild.classList.add('bg-on-primary');
+          } else {
+            btn.classList.remove('bg-primary', 'justify-end');
+            btn.classList.add('bg-surface-container-high', 'justify-start');
+            btn.firstElementChild.classList.remove('bg-on-primary');
+            btn.firstElementChild.classList.add('bg-on-surface-variant');
+          }
+        });
+      });
+
+      const toast = document.getElementById('action-toast');
+      function showToast(msg) {
+        toast.textContent = msg;
+        toast.classList.remove('hidden');
+        setTimeout(() => toast.classList.add('hidden'), 3000);
+      }
+
+      // Cascade Purge & Verify -> POST /api/forget
+      const certList = document.getElementById('cert-log-list');
+      const tagInput = document.getElementById('unlearn-tag-input');
+      document.getElementById('btn-cascade-purge').addEventListener('click', async () => {
+        const tag = tagInput.value.replace('retention_tag:', '').trim() || 'pii_user42';
+        const nowTime = new Date().toISOString().slice(11, 19);
+        let detail = `VERIFIED · 0.00`;
+        try {
+          const res = await fetch(`${API_BASE}/api/forget`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ tag })
+          });
+          if (!res.ok) throw new Error('forget failed');
+          const data = await res.json();
+          const count = (data.pruned_trace_ids || []).length;
+          detail = `VERIFIED · ${count} purged · 0.00`;
+          showToast(`Purged ${count} traces for ${tag}`);
+          pollBackend();
+        } catch {
+          showToast(`Mock purge verified for ${tag}`);
+        }
+        const li = document.createElement('li');
+        li.className = 'flex items-center justify-between gap-sm';
+        li.innerHTML = `
+          <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">${nowTime} UTC · ${tag}</span>
+          <span class="font-mono text-mono-sm text-verified tabular-nums" data-design-text-token="mono-sm">${detail}</span>
+        `;
+        certList.prepend(li);
+      });
+
+      // Shared Header Controls
+      let encodingMode = true;
+      const achToggle = document.getElementById('ach-mode-toggle');
+      const achLabel = document.getElementById('ach-mode-label');
+      achToggle.addEventListener('click', () => {
+        encodingMode = !encodingMode;
+        achLabel.textContent = encodingMode
+          ? 'Acetylcholine Mode: Encoding (0.88)'
+          : 'Acetylcholine Mode: Retrieval (0.24)';
+      });
+
+      document.getElementById('btn-sleep-replay').addEventListener('click', async () => {
+        try {
+          const res = await fetch(`${API_BASE}/api/sleep`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ replay_steps: 8 })
+          });
+          if (!res.ok) throw new Error();
+          const d = await res.json();
+          showToast(`Replay: ${d.consolidated_count ?? 0} consolidated`);
+          pollBackend();
+        } catch {
+          showToast('Replay cycle queued · 128 traces (Mock)');
+        }
+      });
+
+      document.getElementById('btn-safe-pruning').addEventListener('click', async () => {
+        try {
+          const res = await fetch(`${API_BASE}/api/prune`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({})
+          });
+          if (!res.ok) throw new Error();
+          const d = await res.json();
+          if (d.aborted_by_guard) {
+            showToast(`Prune aborted by guard: ${d.abort_reason || 'safety threshold'}`);
+          } else {
+            const count = (d.pruned_index_ids || []).length + (d.pruned_edge_ids || []).length;
+            showToast(`Safe pruning complete · ${count} items pruned (Δerr ${(d.validation_error_delta ?? 0).toFixed(3)})`);
+          }
+          pollBackend();
+        } catch {
+          showToast('Safe pruning complete · 14 stale edges (Mock)');
+        }
+      });
+    })();
+  </script>
+
+
+</body></html>
