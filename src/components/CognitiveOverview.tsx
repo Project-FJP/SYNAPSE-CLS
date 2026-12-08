@@ -40,8 +40,8 @@ export function CognitiveOverview({ state }: CognitiveOverviewProps) {
 
   return (
     <div className="flex flex-col gap-5 flex-1">
-      {/* Top KPI Strip (4 compact cards) */}
-      <section aria-label="Memory Subsystem KPIs" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 items-stretch">
+      {/* Top KPI Strip (2x2 compact cards inside window width) */}
+      <section aria-label="Memory Subsystem KPIs" className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 items-stretch">
         {/* KPI 1: Working Memory Slots */}
         <article className="h-full bg-surface-container-low border border-outline-variant rounded-[8px] p-4 flex flex-col justify-between gap-3">
           <header className="flex items-center justify-between gap-2">

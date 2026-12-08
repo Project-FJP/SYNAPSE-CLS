@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import hmac
 import json
@@ -11,9 +12,11 @@ import uuid
 from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from synapse_cls.config import SynapseConfig
+from synapse_cls.core.fast_extractor import DeterministicExtractor, expand_aliases
+from synapse_cls.core.formatter import format_memory_output
 from synapse_cls.core.hippocampus import HippocampalMemorySystem
 from synapse_cls.core.index import InvertedSDRIndex
 from synapse_cls.core.procedural import BasalGangliaProceduralMemory
@@ -24,7 +27,24 @@ from synapse_cls.core.semantic import (
     SemanticNodeRecord,
     compute_consensus_prototype,
 )
+from synapse_cls.core.sleep_pipeline import (
+    SLEEP_OUTPUT_SCHEMA,
+    SafeMultiPhaseSleepPipeline,
+    SleepCycleResult,
+    SleepEpisodeInput,
+    SleepLLMClient,
+)
 from synapse_cls.core.storage import SQLiteWALManager, WriteTransactionContext
+from synapse_cls.core.temporal_models import (
+    AgentRolePreset,
+    MemoryPresetConfig,
+    TemporalSemanticTriple,
+    is_functional_predicate,
+    iso_after_seconds,
+    map_role_preset_to_trust,
+    parse_iso_ms,
+    recency_weight,
+)
 from synapse_cls.core.working_memory import WorkingMemoryBuffer
 from synapse_cls.models import (
     AgentPolicy,
@@ -134,6 +154,7 @@ class SynapseEngine:
         self._time_fn = time_fn or time.time
         self.storage = SQLiteWALManager(db_path, config=self.config)
         self.encoder = SDREncoder(config=self.config, vectorizer=vectorizer)
+        self.extractor = DeterministicExtractor()
         self.index = InvertedSDRIndex(config=self.config)
         self.working_memory = WorkingMemoryBuffer(config=self.config, time_fn=self._time_fn)
         self.hippocampus = HippocampalMemorySystem(config=self.config)
@@ -144,6 +165,15 @@ class SynapseEngine:
         self._initialized = False
         self.last_activity_ts: float = self._time_fn()
         self._sleep_scheduler: BackgroundSleepScheduler | None = None
+        self.last_sleep_cycle_result: SleepCycleResult | None = None
+
+    def _now_iso(self, ts: float | None = None) -> str:
+        eff_ts = self._time_fn() if ts is None else ts
+        return dt.datetime.fromtimestamp(eff_ts, tz=dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _now_ms(self, ts: float | None = None) -> int:
+        eff_ts = self._time_fn() if ts is None else ts
+        return int(eff_ts * 1000)
 
     def initialize(self, hydrate: bool = True) -> None:
         self.storage.initialize()
@@ -156,9 +186,17 @@ class SynapseEngine:
             self.storage.initialize()
             self._initialized = True
 
+        now_iso = self._now_iso()
         with self.storage.read_connection(consistent_snapshot=True) as rconn:
             ep_rows = rconn.execute(
-                "SELECT episode_id, sdr_blob FROM episodic_traces WHERE status = 'ACTIVE'"
+                """
+                SELECT episode_id, sdr_blob
+                FROM episodic_traces
+                WHERE status = 'ACTIVE'
+                  AND soft_deleted_at_iso IS NULL
+                  AND (expires_at_iso IS NULL OR expires_at_iso > ?)
+                """,
+                (now_iso,),
             ).fetchall()
             ep_entries: list[tuple[RecordType, str, tuple[int, ...]]] = [
                 (
@@ -195,6 +233,29 @@ class SynapseEngine:
     def close(self) -> None:
         self.stop_sleep_scheduler()
         self.storage.close()
+
+    def set_memory_preset(self, preset_name: str, **overrides: Any) -> MemoryPresetConfig:
+        """Schaltet das aktive Memory-Preset atomar für Engine und alle Subsysteme um."""
+        clean_overrides = {k: v for k, v in overrides.items() if v is not None}
+        new_preset = MemoryPresetConfig.from_preset(preset_name, **clean_overrides)
+        new_config = self.config.model_copy(
+            update={
+                "preset": new_preset,
+                "idle_sleep_seconds": new_preset.sleep_idle_seconds,
+                "soft_delete_grace_hours": new_preset.soft_delete_grace_hours,
+                "recency_half_life_hours": new_preset.recency_half_life_hours,
+                "default_output_format": new_preset.output_format,
+            }
+        )
+        self.config = new_config
+        self.storage.config = new_config
+        self.encoder.config = new_config
+        self.index.config = new_config
+        self.working_memory.config = new_config
+        self.hippocampus.config = new_config
+        self.semantic_memory.config = new_config
+        self.procedural_memory.config = new_config
+        return new_preset
 
     @staticmethod
     def _normalize_str(value: str) -> str:
@@ -528,6 +589,133 @@ class SynapseEngine:
                     break
         return conflicts
 
+    def _persist_temporal_triples(
+        self,
+        tx: WriteTransactionContext,
+        episode_id: str,
+        triples: Sequence[TemporalSemanticTriple],
+        now_iso: str,
+        now_int: int,
+        *,
+        allow_supersede: bool,
+        superseded_hints: Sequence[tuple[str, str, str]] = (),
+    ) -> list[str]:
+        """Persistiert TemporalSemanticTriples und führt optional bi-temporales Auto-Supersede aus."""
+        superseded_episode_ids: set[str] = set()
+
+        for tt in triples:
+            tx.conn.execute(
+                """
+                INSERT INTO temporal_triples (
+                    triple_id, subject, predicate, object, tags_json,
+                    functional, negated, created_at_iso, last_verified_iso,
+                    valid_from_iso, valid_to_iso, expires_at_iso, soft_deleted_at_iso,
+                    trust_tier, provenance, source_episode_id, superseded_by_id, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(triple_id) DO UPDATE SET
+                    last_verified_iso = excluded.last_verified_iso,
+                    valid_to_iso = excluded.valid_to_iso,
+                    soft_deleted_at_iso = excluded.soft_deleted_at_iso,
+                    superseded_by_id = excluded.superseded_by_id,
+                    status = excluded.status
+                """,
+                (
+                    tt.triple_id,
+                    tt.subject,
+                    tt.predicate,
+                    tt.obj,
+                    canonical_json(list(tt.tags)),
+                    1 if tt.functional else 0,
+                    1 if tt.negated else 0,
+                    tt.created_at_iso,
+                    tt.last_verified_iso,
+                    tt.valid_from_iso,
+                    tt.valid_to_iso,
+                    tt.expires_at_iso,
+                    tt.soft_deleted_at_iso,
+                    float(tt.trust_tier),
+                    tt.provenance,
+                    tt.source_trace_id or episode_id,
+                    tt.superseded_by_id,
+                    tt.status,
+                ),
+            )
+
+            if allow_supersede and self.config.preset.auto_supersede_functional and tt.functional and not tt.negated and tt.status == "active":
+                old_rows = tx.conn.execute(
+                    """
+                    SELECT triple_id, source_episode_id, trust_tier
+                    FROM temporal_triples
+                    WHERE status = 'active'
+                      AND soft_deleted_at_iso IS NULL
+                      AND triple_id != ?
+                      AND LOWER(subject) = LOWER(?)
+                      AND LOWER(predicate) = LOWER(?)
+                      AND LOWER(object) != LOWER(?)
+                      AND trust_tier <= ?
+                    """,
+                    (tt.triple_id, tt.subject, tt.predicate, tt.obj, float(tt.trust_tier) + 1e-9),
+                ).fetchall()
+                for old_r in old_rows:
+                    old_tid = str(old_r["triple_id"])
+                    old_ep = str(old_r["source_episode_id"])
+                    soft_del = None if self.config.preset.keep_invalidated_history else now_iso
+                    tx.conn.execute(
+                        """
+                        UPDATE temporal_triples
+                        SET status = 'superseded',
+                            valid_to_iso = ?,
+                            soft_deleted_at_iso = COALESCE(soft_deleted_at_iso, ?),
+                            superseded_by_id = ?
+                        WHERE triple_id = ?
+                        """,
+                        (now_iso, soft_del, tt.triple_id, old_tid),
+                    )
+                    if old_ep != episode_id:
+                        superseded_episode_ids.add(old_ep)
+
+        if allow_supersede and superseded_hints:
+            by_sp = {(t.subject.casefold(), t.predicate.casefold()): t for t in triples if not t.negated}
+            for h_subj, h_pred, h_old_obj in superseded_hints:
+                rep = by_sp.get((h_subj.casefold(), h_pred.casefold()))
+                rep_id = rep.triple_id if rep is not None else None
+                rep_tier = float(rep.trust_tier) if rep is not None else 1.0
+                soft_del = None if self.config.preset.keep_invalidated_history else now_iso
+                hint_rows = tx.conn.execute(
+                    """
+                    SELECT triple_id, source_episode_id
+                    FROM temporal_triples
+                    WHERE status = 'active'
+                      AND soft_deleted_at_iso IS NULL
+                      AND LOWER(subject) = LOWER(?)
+                      AND LOWER(predicate) = LOWER(?)
+                      AND LOWER(object) = LOWER(?)
+                      AND trust_tier <= ?
+                      AND source_episode_id != ?
+                    """,
+                    (h_subj, h_pred, h_old_obj, rep_tier + 1e-9, episode_id),
+                ).fetchall()
+                for hr in hint_rows:
+                    tx.conn.execute(
+                        """
+                        UPDATE temporal_triples
+                        SET status = 'superseded',
+                            valid_to_iso = ?,
+                            soft_deleted_at_iso = COALESCE(soft_deleted_at_iso, ?),
+                            superseded_by_id = ?
+                        WHERE triple_id = ?
+                        """,
+                        (now_iso, soft_del, rep_id, str(hr["triple_id"])),
+                    )
+                    superseded_episode_ids.add(str(hr["source_episode_id"]))
+
+        for sup_ep in superseded_episode_ids:
+            tx.conn.execute(
+                "UPDATE episodic_traces SET version = version + 1, updated_at = ? WHERE episode_id = ?",
+                (now_int, sup_ep),
+            )
+        return sorted(superseded_episode_ids)
+
     # ------------------------------------------------------------------
     # Stufe 1: Aufnahme & Filterung (remember / encode_episode)
     # ------------------------------------------------------------------
@@ -546,6 +734,9 @@ class SynapseEngine:
         replay_priority: float = 0.5,
         is_protected: bool = False,
         prev_episode_id: str | None = None,
+        auto_extract: bool = True,
+        ttl_seconds: float | None = None,
+        role_preset: AgentRolePreset | str | None = None,
     ) -> RememberResult:
         if not self._initialized:
             self.initialize(hydrate=True)
@@ -553,11 +744,42 @@ class SynapseEngine:
         policy = self._enforce_write_policy(agent_id)
         now_float = self._time_fn()
         now_int = int(now_float)
+        now_iso = self._now_iso(now_float)
         ep_id = episode_id or f"ep_{uuid.uuid4().hex[:16]}"
+        clean_tags = tuple(sorted(set(tags or ())))
 
         eff_trust = policy.max_trust_bucket
         if requested_trust is not None and requested_trust.rank < eff_trust.rank:
             eff_trust = requested_trust
+
+        role_name = "worker"
+        force_quarantine = False
+        if role_preset is not None:
+            role_enum = (
+                AgentRolePreset(role_preset.strip().lower())
+                if isinstance(role_preset, str)
+                else role_preset
+            )
+            role_cfg = map_role_preset_to_trust(role_enum)
+            role_name = role_enum.value
+            preset_bucket: TrustBucket = role_cfg["trust_bucket"]
+            if preset_bucket.rank < eff_trust.rank:
+                eff_trust = preset_bucket
+            force_quarantine = bool(role_cfg.get("force_quarantine", False))
+
+        if force_quarantine:
+            eff_trust = TrustBucket.UNVERIFIED_CHAT
+            ep_status = EpisodeStatus.QUARANTINED
+            triple_status: str = "quarantined"
+        else:
+            ep_status = EpisodeStatus.ACTIVE
+            triple_status = "active"
+
+        expires_at_iso = (
+            iso_after_seconds(ttl_seconds, base_iso=now_iso)
+            if ttl_seconds is not None
+            else None
+        )
 
         eff_context = context or ContextMetadata(timestamp=now_int, agent_id=agent_id)
         if eff_context.timestamp is None or eff_context.agent_id is None:
@@ -569,17 +791,83 @@ class SynapseEngine:
                 extra=eff_context.extra,
             )
 
-        derived_triples = self._derive_triples(
-            episode_id=ep_id, text=text, symbols=symbols, explicit_triples=triples
-        )
+        extracted = None
+        if auto_extract and triples is None and text and text.strip():
+            extracted = self.extractor.extract(
+                text,
+                trust_tier=eff_trust.default_ca3_weight,
+                provenance=f"system1:{agent_id}",
+                tags=clean_tags,
+                ttl_seconds=ttl_seconds,
+                source_trace_id=ep_id,
+                status=triple_status,
+                now_iso=now_iso,
+            )
+
+        if extracted is not None:
+            temporal_triples: list[TemporalSemanticTriple] = list(extracted.triples)
+            seen_tt = {
+                (t.subject.casefold(), t.predicate.casefold(), t.obj.casefold())
+                for t in temporal_triples
+            }
+            sym_triples = self._derive_triples(
+                episode_id=ep_id, text=None, symbols=symbols, explicit_triples=None
+            )
+            for st in sym_triples:
+                k_sp = (st.subject.casefold(), st.predicate.casefold(), st.object.casefold())
+                if k_sp not in seen_tt:
+                    seen_tt.add(k_sp)
+                    temporal_triples.append(
+                        TemporalSemanticTriple.from_semantic_triple(
+                            st,
+                            source_trace_id=ep_id,
+                            trust_tier=eff_trust.default_ca3_weight,
+                            provenance=f"system1:{agent_id}",
+                            tags=clean_tags,
+                            expires_at_iso=expires_at_iso,
+                            status=triple_status,  # type: ignore[arg-type]
+                            valid_from_iso=now_iso,
+                        )
+                    )
+            derived_triples = [t.to_semantic_triple() for t in temporal_triples]
+            eff_symbols: Sequence[str] | Mapping[str, Any] | None = (
+                symbols if symbols is not None else (extracted.symbols or None)
+            )
+            eff_aliases: tuple[str, ...] | None = extracted.aliases or None
+            superseded_hints = extracted.superseded_hints
+        else:
+            derived_triples = self._derive_triples(
+                episode_id=ep_id, text=text, symbols=symbols, explicit_triples=triples
+            )
+            temporal_triples = [
+                TemporalSemanticTriple.from_semantic_triple(
+                    t,
+                    source_trace_id=ep_id,
+                    trust_tier=eff_trust.default_ca3_weight,
+                    provenance="explicit" if triples is not None else f"system1:{agent_id}",
+                    tags=clean_tags,
+                    expires_at_iso=expires_at_iso,
+                    status=triple_status,  # type: ignore[arg-type]
+                    valid_from_iso=now_iso,
+                )
+                for t in derived_triples
+            ]
+            eff_symbols = symbols
+            eff_aliases = None
+            superseded_hints = ()
+
         sdr = self.encoder.encode(
-            text=text, symbols=symbols, triples=derived_triples, context=eff_context
+            text=text,
+            symbols=eff_symbols,
+            triples=derived_triples,
+            context=eff_context,
+            aliases=eff_aliases,
         )
         if not sdr.active_bits:
             return RememberResult(accepted=False, dropped_by_predictive_coding=True, salience=0.0)
 
         salience, _ = self.semantic_memory.compute_prediction_error(sdr.active_bits, self.index)
-        if salience < self.config.salience_threshold:
+        if not force_quarantine and salience < self.config.salience_threshold:
             return RememberResult(accepted=False, dropped_by_predictive_coding=True, salience=salience)
 
         neighbor_min_ov = max(2, min(self.config.min_candidate_overlap, len(sdr.active_bits) // 3))
@@ -602,13 +890,46 @@ class SynapseEngine:
             episode_id=ep_id, raw_sdr=sdr, neighbor_bits_map=neighbor_bits_map, context_salt=context_salt
         )
 
-        conflicts = self._detect_conflicts(
-            episode_id=ep_id,
-            sdr_bits=sdr.active_bits,
-            symbol_bits=sdr.symbol_bits,
-            new_triples=derived_triples,
-            created_at=now_int,
+        raw_conflicts = (
+            []
+            if force_quarantine
+            else self._detect_conflicts(
+                episode_id=ep_id,
+                sdr_bits=sdr.active_bits,
+                symbol_bits=sdr.symbol_bits,
+                new_triples=derived_triples,
+                created_at=now_int,
+            )
         )
+
+        # Konflikte unterdrücken, wenn ein vertrauenswürdigerer/gleichwertiger Agent ein funktionales Faktum sauber ablöst
+        superseded_by_auto: set[str] = set()
+        if raw_conflicts and self.config.preset.auto_supersede_functional and not force_quarantine:
+            func_sps = {
+                (t.subject.casefold(), t.predicate.casefold())
+                for t in temporal_triples
+                if t.functional and not t.negated
+            }
+            if func_sps:
+                with self.storage.read_connection() as rconn:
+                    for cfl in raw_conflicts:
+                        tgt = cfl.existing_target_id
+                        rows = rconn.execute(
+                            """
+                            SELECT subject, predicate, trust_tier
+                            FROM temporal_triples
+                            WHERE source_episode_id = ? AND status = 'active'
+                            """,
+                            (tgt,),
+                        ).fetchall()
+                        if rows and all(
+                            (str(r["subject"]).casefold(), str(r["predicate"]).casefold()) in func_sps
+                            and float(r["trust_tier"]) <= eff_trust.default_ca3_weight + 1e-9
+                            for r in rows
+                        ):
+                            superseded_by_auto.add(cfl.conflict_id)
+
+        conflicts = [c for c in raw_conflicts if c.conflict_id not in superseded_by_auto]
 
         triples_json_list = [t.model_dump(mode="json") for t in derived_triples]
         ctx_json_dict = eff_context.model_dump(mode="json")
@@ -628,8 +949,9 @@ class SynapseEngine:
                 INSERT INTO episodic_traces (
                     episode_id, agent_id, sdr_blob, active_bits_json, context_meta_json,
                     canonical_triples, raw_summary_ref, trust_bucket, consolidation_stage,
-                    is_labilized, status, tags_json, content_hash, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0, 'ACTIVE', ?, ?, ?, ?)
+                    is_labilized, status, tags_json, content_hash, created_at, updated_at,
+                    version, expires_at_iso, soft_deleted_at_iso, role_preset
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0, ?, ?, ?, ?, ?, 1, ?, NULL, ?)
                 """,
                 (
                     ep_id,
@@ -640,10 +962,13 @@ class SynapseEngine:
                     canonical_json(triples_json_list),
                     raw_summary_ref if raw_summary_ref is not None else text,
                     eff_trust.value,
-                    canonical_json(sorted(set(tags or ()))),
+                    ep_status.value,
+                    canonical_json(list(clean_tags)),
                     content_hash,
                     now_int,
                     now_int,
+                    expires_at_iso,
+                    role_name,
                 ),
             )
             tx.conn.execute(
@@ -658,7 +983,7 @@ class SynapseEngine:
                     json.dumps(list(dg_bits)),
                     json.dumps(list(dg_bits)),
                     prev_episode_id,
-                    float(max(replay_priority, salience)),
+                    0.0 if force_quarantine else float(max(replay_priority, salience)),
                     1 if is_protected else 0,
                 ),
             )
@@ -668,8 +993,19 @@ class SynapseEngine:
                     (ep_id, prev_episode_id),
                 )
 
-            self.hippocampus.record_episode_weights(
-                tx=tx, episode_id=ep_id, ca3_bits=dg_bits, trust_weight=eff_trust.default_ca3_weight
+            if not force_quarantine:
+                self.hippocampus.record_episode_weights(
+                    tx=tx, episode_id=ep_id, ca3_bits=dg_bits, trust_weight=eff_trust.default_ca3_weight
+                )
+
+            self._persist_temporal_triples(
+                tx=tx,
+                episode_id=ep_id,
+                triples=temporal_triples,
+                now_iso=now_iso,
+                now_int=now_int,
+                allow_supersede=not force_quarantine,
+                superseded_hints=superseded_hints,
             )
 
             for cfl in conflicts:
@@ -699,23 +1035,26 @@ class SynapseEngine:
                     "salience": round(salience, 4),
                     "dg_separated": dg_separated,
                     "trust_bucket": eff_trust.value,
+                    "status": ep_status.value,
+                    "role_preset": role_name,
                     "conflicts": [c.conflict_id for c in conflicts],
                 },
                 timestamp=now_int,
             )
 
-            tx.after_commit(lambda: self.index.add(RecordType.EPISODIC, ep_id, sdr.active_bits))
-            tx.after_commit(
-                lambda: self.working_memory.put(
-                    episode_id=ep_id,
-                    active_bits=sdr.active_bits,
-                    triples=tuple(derived_triples),
-                    trust_bucket=eff_trust,
-                    agent_id=agent_id,
-                    session_id=eff_context.session_id,
-                    base_activation=max(0.5, salience),
+            if not force_quarantine:
+                tx.after_commit(lambda: self.index.add(RecordType.EPISODIC, ep_id, sdr.active_bits))
+                tx.after_commit(
+                    lambda: self.working_memory.put(
+                        episode_id=ep_id,
+                        active_bits=sdr.active_bits,
+                        triples=tuple(derived_triples),
+                        trust_bucket=eff_trust,
+                        agent_id=agent_id,
+                        session_id=eff_context.session_id,
+                        base_activation=max(0.5, salience),
+                    )
                 )
-            )
 
         self.last_activity_ts = now_float
         return RememberResult(
@@ -743,6 +1082,9 @@ class SynapseEngine:
         replay_priority: float = 0.5,
         is_protected: bool = False,
         prev_episode_id: str | None = None,
+        auto_extract: bool = True,
+        ttl_seconds: float | None = None,
+        role_preset: AgentRolePreset | str | None = None,
     ) -> RememberResult:
         return self.encode_episode(
             agent_id=agent_id,
@@ -757,6 +1099,9 @@ class SynapseEngine:
             replay_priority=replay_priority,
             is_protected=is_protected,
             prev_episode_id=prev_episode_id,
+            auto_extract=auto_extract,
+            ttl_seconds=ttl_seconds,
+            role_preset=role_preset,
         )
 
     # ------------------------------------------------------------------
@@ -798,13 +1143,31 @@ class SynapseEngine:
         triples: Sequence[SemanticTriple] | None = None,
         context: ContextMetadata | None = None,
         top_k: int = 5,
+        include_history: bool = False,
+        output_format: Literal["auto", "markdown", "yaml", "json", "toon"] | None = None,
+        format_purpose: str = "rules_or_briefing",
     ) -> RecallResult:
         if not self._initialized:
             self.initialize(hydrate=True)
 
         t0 = time.perf_counter()
+        now_float = self._time_fn()
+        now_ms = self._now_ms(now_float)
+        now_iso = self._now_iso(now_float)
+
+        query_aliases: Sequence[str] | None = None
+        if symbols is None and query_text:
+            q_tokens = re.findall(r"[\w\-]+", query_text)
+            q_al = expand_aliases(q_tokens)
+            if q_al:
+                query_aliases = q_al
+
         query_sdr = self.encoder.encode(
-            text=query_text, symbols=symbols, triples=triples, context=context
+            text=query_text,
+            symbols=symbols,
+            triples=triples,
+            context=context,
+            aliases=query_aliases,
         )
         query_bits = query_sdr.active_bits
         if not query_bits:
@@ -815,6 +1178,11 @@ class SynapseEngine:
                 provenance=(),
                 completed_bits=(),
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
+                formatted_output=(
+                    format_memory_output((), mode=output_format, purpose=format_purpose)
+                    if output_format is not None
+                    else None
+                ),
             )
 
         initial_min_ov = (
@@ -848,7 +1216,7 @@ class SynapseEngine:
 
         ranked_keys = sorted(
             merged_scores.items(), key=lambda kv: (-kv[1], kv[0][0].value, kv[0][1])
-        )[: max(top_k * 2, 10)]
+        )[: max(top_k * 3, 15)]
 
         ep_ids = [rid for (rtype, rid), _ in ranked_keys if rtype is RecordType.EPISODIC]
         sem_ids = [rid for (rtype, rid), _ in ranked_keys if rtype is RecordType.SEMANTIC]
@@ -856,9 +1224,11 @@ class SynapseEngine:
         corrupted_to_lock: list[tuple[str, str, str, str, TrustBucket]] = []
         verified_episodes: dict[str, dict[str, Any]] = {}
         open_conflicts_by_target: dict[str, list[str]] = defaultdict(list)
+        blocked_sem_triples: set[tuple[str, str, str]] = set()
 
         if ep_ids or sem_ids:
             with self.storage.read_connection(consistent_snapshot=True) as rconn:
+                tt_by_ep: dict[str, list[sqlite3.Row]] = defaultdict(list)
                 if ep_ids:
                     placeholders = ",".join("?" for _ in ep_ids)
                     rows = rconn.execute(
@@ -866,6 +1236,7 @@ class SynapseEngine:
                         SELECT e.episode_id, e.agent_id, e.sdr_blob, e.context_meta_json,
                                e.canonical_triples, e.trust_bucket, e.status,
                                e.content_hash, e.created_at,
+                               e.expires_at_iso, e.soft_deleted_at_iso,
                                COALESCE(h.ca3_attractor_seed, '[]') AS ca3_seed
                         FROM episodic_traces e
                         LEFT JOIN hippocampal_indices h ON h.episode_id = e.episode_id
@@ -874,10 +1245,28 @@ class SynapseEngine:
                         ep_ids,
                     ).fetchall()
 
+                    tt_rows = rconn.execute(
+                        f"""
+                        SELECT triple_id, subject, predicate, object, expires_at_iso,
+                               soft_deleted_at_iso, trust_tier, source_episode_id, status
+                        FROM temporal_triples
+                        WHERE source_episode_id IN ({placeholders})
+                        ORDER BY valid_from_iso DESC
+                        """,
+                        ep_ids,
+                    ).fetchall()
+                    for tr_row in tt_rows:
+                        tt_by_ep[str(tr_row["source_episode_id"])].append(tr_row)
+
                     for row in rows:
                         ep_id = str(row["episode_id"])
                         status = EpisodeStatus(row["status"])
                         if status in (EpisodeStatus.QUARANTINED, EpisodeStatus.CORRUPTED):
+                            continue
+                        if row["soft_deleted_at_iso"] is not None:
+                            continue
+                        ep_exp = row["expires_at_iso"]
+                        if ep_exp is not None and str(ep_exp) <= now_iso:
                             continue
 
                         triples_raw = json.loads(row["canonical_triples"])
@@ -900,12 +1289,50 @@ class SynapseEngine:
                             )
                             continue
 
+                        ep_tt_rows = tt_by_ep.get(ep_id, [])
+                        if ep_tt_rows:
+                            allowed_statuses = (
+                                {"active", "superseded"} if include_history else {"active"}
+                            )
+                            filtered_triples: list[SemanticTriple] = []
+                            for ttr in ep_tt_rows:
+                                t_status = str(ttr["status"])
+                                t_soft = ttr["soft_deleted_at_iso"]
+                                t_exp = ttr["expires_at_iso"]
+                                if t_soft is not None:
+                                    continue
+                                if t_exp is not None and str(t_exp) <= now_iso:
+                                    continue
+                                if t_status not in allowed_statuses:
+                                    blocked_sem_triples.add(
+                                        (
+                                            self._normalize_str(str(ttr["subject"])),
+                                            self._normalize_str(str(ttr["predicate"])),
+                                            self._normalize_str(str(ttr["object"])),
+                                        )
+                                    )
+                                    continue
+                                filtered_triples.append(
+                                    SemanticTriple(
+                                        subject=str(ttr["subject"]),
+                                        predicate=str(ttr["predicate"]),
+                                        object=str(ttr["object"]),
+                                        source_episode_ids=(ep_id,),
+                                        confidence=float(ttr["trust_tier"]),
+                                    )
+                                )
+                            ep_triples_tuple = tuple(filtered_triples)
+                        else:
+                            ep_triples_tuple = tuple(
+                                SemanticTriple.model_validate(item) for item in triples_raw
+                            )
+
                         verified_episodes[ep_id] = {
                             "episode_id": ep_id,
                             "agent_id": str(row["agent_id"]),
                             "created_at": int(row["created_at"]),
                             "trust_bucket": tb,
-                            "triples": tuple(SemanticTriple.model_validate(item) for item in triples_raw),
+                            "triples": ep_triples_tuple,
                             "bits": {int(b) for b in unpack_bits(sdr_bytes, self.config.total_bits)},
                             "session_id": ctx_raw.get("session_id"),
                         }
@@ -931,6 +1358,25 @@ class SynapseEngine:
         if corrupted_to_lock:
             self._quarantine_corrupted_episodes(corrupted_to_lock)
 
+        # Recency-Decay auf die verifizierten Kandidaten anwenden
+        half_life = self.config.preset.recency_half_life_hours
+        weighted_ranked: list[tuple[tuple[RecordType, str], float]] = []
+        for (rtype, rid), base_score in ranked_keys:
+            if rtype is RecordType.EPISODIC:
+                ep = verified_episodes.get(rid)
+                if ep is None:
+                    continue
+                rw = recency_weight(int(ep["created_at"]) * 1000, now_ms, half_life_hours=half_life)
+                weighted_ranked.append(((rtype, rid), base_score * rw))
+            else:
+                node = self.semantic_memory.get_node(rid)
+                if node is None:
+                    continue
+                rw = recency_weight(int(node.updated_at) * 1000, now_ms, half_life_hours=half_life)
+                weighted_ranked.append(((rtype, rid), base_score * rw))
+
+        weighted_ranked.sort(key=lambda kv: (-kv[1], kv[0][0].value, kv[0][1]))
+
         collected_triples: list[SemanticTriple] = []
         provenance_list: list[ProvenanceRecord] = []
         seen_triple_keys: set[tuple[str, str, str]] = set()
@@ -939,7 +1385,7 @@ class SynapseEngine:
         primary_episode: dict[str, Any] | None = None
         primary_semantic: SemanticNodeRecord | None = None
 
-        for (rtype, rid), _score in ranked_keys:
+        for (rtype, rid), _score in weighted_ranked:
             if len(provenance_list) >= top_k:
                 break
             if rtype is RecordType.EPISODIC:
@@ -1000,6 +1446,8 @@ class SynapseEngine:
                 for tr in node.canonical_triples:
                     sp_key = (self._normalize_str(tr.subject), self._normalize_str(tr.predicate))
                     t_key = (*sp_key, self._normalize_str(tr.object))
+                    if not include_history and t_key in blocked_sem_triples:
+                        continue
                     best_rank = seen_sp_best_trust.get(sp_key, 0)
                     if node.trust_bucket.rank < best_rank:
                         continue
@@ -1054,6 +1502,12 @@ class SynapseEngine:
         else:
             verdict = ConfidenceVerdict.WAHRSCHEINLICH
 
+        formatted_out = (
+            format_memory_output(collected_triples, mode=output_format, purpose=format_purpose)
+            if output_format is not None
+            else None
+        )
+
         return RecallResult(
             semantic_triples=tuple(collected_triples),
             reconstructed_gap_ratio=round(gap_ratio, 6),
@@ -1062,6 +1516,7 @@ class SynapseEngine:
             completed_bits=completed_bits,
             corrupted_ids_detected=tuple(item[0] for item in corrupted_to_lock),
             latency_ms=(time.perf_counter() - t0) * 1000.0,
+            formatted_output=formatted_out,
         )
 
     def recall(
@@ -1071,9 +1526,19 @@ class SynapseEngine:
         triples: Sequence[SemanticTriple] | None = None,
         context: ContextMetadata | None = None,
         top_k: int = 5,
+        include_history: bool = False,
+        output_format: Literal["auto", "markdown", "yaml", "json", "toon"] | None = None,
+        format_purpose: str = "rules_or_briefing",
     ) -> RecallResult:
         return self.retrieve_and_reconstruct(
-            query_text=query_text, symbols=symbols, triples=triples, context=context, top_k=top_k
+            query_text=query_text,
+            symbols=symbols,
+            triples=triples,
+            context=context,
+            top_k=top_k,
+            include_history=include_history,
+            output_format=output_format,
+            format_purpose=format_purpose,
         )
 
     # ------------------------------------------------------------------
@@ -1360,6 +1825,8 @@ class SynapseEngine:
         batch_size: int = 50,
         consolidation_step: float = 0.5,
         cycles: int = 1,
+        sleep_llm: SleepLLMClient | None = None,
+        measure_error_fn: Callable[[sqlite3.Connection], float] | None = None,
     ) -> ConsolidationResult:
         if not self._initialized:
             self.initialize(hydrate=True)
@@ -1372,28 +1839,36 @@ class SynapseEngine:
         total_pol_merged = 0
         total_downgrades_blocked = 0
         total_corrupted = 0
+        last_sleep_res: SleepCycleResult | None = None
 
         for _cycle in range(max(1, cycles)):
-            now_int = int(self._time_fn())
+            now_float = self._time_fn()
+            now_int = int(now_float)
+            now_iso = self._now_iso(now_float)
             with self.storage.read_connection(consistent_snapshot=True) as rconn:
                 ep_rows = rconn.execute(
                     """
                     SELECT e.episode_id, e.agent_id, e.sdr_blob, e.context_meta_json,
-                           e.canonical_triples, e.trust_bucket, e.consolidation_stage,
-                           e.status, e.content_hash, e.created_at,
+                           e.canonical_triples, e.raw_summary_ref, e.trust_bucket,
+                           e.consolidation_stage, e.status, e.content_hash, e.created_at,
+                           e.tags_json, COALESCE(e.version, 1) AS version,
                            COALESCE(h.ca3_attractor_seed, '[]') AS ca3_seed
                     FROM episodic_traces e
                     JOIN hippocampal_indices h ON h.episode_id = e.episode_id
-                    WHERE e.status = 'ACTIVE' AND e.consolidation_stage < 1.0
+                    WHERE e.status = 'ACTIVE'
+                      AND e.soft_deleted_at_iso IS NULL
+                      AND (e.expires_at_iso IS NULL OR e.expires_at_iso > ?)
+                      AND e.consolidation_stage < 1.0
                     ORDER BY h.replay_priority DESC, e.created_at ASC
                     LIMIT ?
                     """,
-                    (batch_size,),
+                    (now_iso, batch_size),
                 ).fetchall()
                 chains = self._extract_active_sequence_chains(rconn)
 
             corrupted_items: list[tuple[str, str, str, str, TrustBucket]] = []
             valid_episodes: list[dict[str, Any]] = []
+            sleep_inputs: list[SleepEpisodeInput] = []
             for row in ep_rows:
                 ep_id = str(row["episode_id"])
                 triples_raw = json.loads(row["canonical_triples"])
@@ -1420,7 +1895,26 @@ class SynapseEngine:
                         "triples": tuple(SemanticTriple.model_validate(item) for item in triples_raw),
                         "trust_bucket": tb,
                         "stage": float(row["consolidation_stage"]),
+                        "version": int(row["version"]),
                     }
+                )
+                raw_txt = row["raw_summary_ref"]
+                if not raw_txt and triples_raw:
+                    raw_txt = "; ".join(
+                        f"{t.get('subject', '')} {t.get('predicate', '')} {t.get('object', '')}"
+                        for t in triples_raw
+                    )
+                sleep_inputs.append(
+                    SleepEpisodeInput(
+                        episode_id=ep_id,
+                        raw_text=str(raw_txt or ""),
+                        trust_tier=tb.default_ca3_weight,
+                        trust_bucket=tb.value,
+                        version=int(row["version"]),
+                        status=str(row["status"]),
+                        created_at_iso=self._now_iso(float(row["created_at"])),
+                        tags=tuple(str(x) for x in json.loads(row["tags_json"])),
+                    )
                 )
 
             if corrupted_items:
@@ -1429,6 +1923,11 @@ class SynapseEngine:
 
             if not valid_episodes and not chains:
                 continue
+
+            # LLM-Batch außerhalb der Write-Transaktion aufrufen, damit parallele Schreib-Locks möglich bleiben
+            precomputed_llm_out: dict[str, Any] | None = None
+            if sleep_llm is not None and sleep_inputs:
+                precomputed_llm_out = sleep_llm.extract_batch(sleep_inputs, SLEEP_OUTPUT_SCHEMA)
 
             with self.storage.write_transaction() as tx:
                 staged_nodes = {n.node_id: n for n in self.semantic_memory.list_nodes()}
@@ -1553,20 +2052,62 @@ class SynapseEngine:
                 total_pol_created += p_created
                 total_pol_merged += p_merged
 
+                if sleep_llm is not None and sleep_inputs:
+                    raw_out = precomputed_llm_out if precomputed_llm_out is not None else {}
+
+                    class _PrecomputedClient:
+                        model_name = sleep_llm.model_name
+                        prompt_version = sleep_llm.prompt_version
+
+                        @staticmethod
+                        def extract_batch(
+                            _eps: Sequence[SleepEpisodeInput],
+                            _schema: dict[str, Any] = SLEEP_OUTPUT_SCHEMA,
+                        ) -> dict[str, Any]:
+                            return raw_out
+
+                    pipeline = SafeMultiPhaseSleepPipeline(
+                        llm_client=_PrecomputedClient(),
+                        config=self.config,
+                    )
+                    err_fn = measure_error_fn or (
+                        lambda c: self._evaluate_validation_anchors(c)[0]
+                    )
+                    with tx.savepoint("sleep_v4_cycle"):
+                        last_sleep_res = pipeline.run_cycle(
+                            tx.conn,
+                            sleep_inputs,
+                            now_iso=now_iso,
+                            measure_error_fn=err_fn,
+                            savepoint_prefix="sleep_inner",
+                        )
+                        if last_sleep_res.rolled_back:
+                            self.storage.append_audit_log(
+                                tx.conn,
+                                agent_id="sleep_scheduler",
+                                operation=AuditOperation.PRUNE_ROLLBACK,
+                                target_id=last_sleep_res.cycle_id,
+                                details=last_sleep_res.model_dump(mode="json"),
+                                timestamp=now_int,
+                            )
+                            tx.after_commit(self.hydrate)
+
                 self.storage.append_audit_log(
                     tx.conn,
                     agent_id="sleep_scheduler",
                     operation=AuditOperation.SLEEP,
-                    target_id=None,
+                    target_id=last_sleep_res.cycle_id if last_sleep_res else None,
                     details={
                         "replayed": len(valid_episodes),
                         "interleaved": total_interleaved,
                         "policies_created": p_created,
                         "policies_merged": p_merged,
+                        "sleep_v4": last_sleep_res.model_dump(mode="json") if last_sleep_res else None,
                     },
                     timestamp=now_int,
                 )
 
+        self.last_sleep_cycle_result = last_sleep_res
         return ConsolidationResult(
             cycles_run=max(1, cycles),
             episodes_replayed=total_replayed,
@@ -1577,6 +2118,7 @@ class SynapseEngine:
             policies_merged=total_pol_merged,
             trust_downgrades_blocked=total_downgrades_blocked,
             corrupted_detected=total_corrupted,
+            sleep_cycle=last_sleep_res.model_dump(mode="json") if last_sleep_res else None,
         )
 
     # ------------------------------------------------------------------
@@ -2067,17 +2609,34 @@ class SynapseEngine:
                     target_ok = e_cnt > 0 or not pruned_edges
             else:
                 if expected_id not in pruned_eps:
-                    target_ok = (
-                        conn.execute(
-                            """
-                            SELECT 1 FROM episodic_traces e
-                            JOIN hippocampal_indices h ON h.episode_id = e.episode_id
-                            WHERE e.episode_id = ? AND e.status = 'ACTIVE'
-                            """,
+                    row_ep = conn.execute(
+                        """
+                        SELECT 1 FROM episodic_traces e
+                        JOIN hippocampal_indices h ON h.episode_id = e.episode_id
+                        WHERE e.episode_id = ?
+                          AND e.status = 'ACTIVE'
+                          AND e.soft_deleted_at_iso IS NULL
+                        """,
+                        (expected_id,),
+                    ).fetchone()
+                    if row_ep is not None:
+                        tt_tot = conn.execute(
+                            "SELECT COUNT(*) FROM temporal_triples WHERE source_episode_id = ?",
                             (expected_id,),
-                        ).fetchone()
-                        is not None
-                    )
+                        ).fetchone()[0]
+                        if int(tt_tot) == 0:
+                            target_ok = True
+                        else:
+                            tt_live = conn.execute(
+                                """
+                                SELECT COUNT(*) FROM temporal_triples
+                                WHERE source_episode_id = ?
+                                  AND status IN ('active', 'hypothesis')
+                                  AND soft_deleted_at_iso IS NULL
+                                """,
+                                (expected_id,),
+                            ).fetchone()[0]
+                            target_ok = int(tt_live) > 0
 
             if not target_ok:
                 failures += 1
@@ -2330,6 +2889,20 @@ class SynapseEngine:
                     tx.after_commit(lambda eid=ep_id: self.index.remove(RecordType.EPISODIC, eid))
 
                 tx.conn.execute(
+                    f"""
+                    UPDATE temporal_triples
+                    SET superseded_by_id = NULL
+                    WHERE superseded_by_id IN (
+                        SELECT triple_id FROM temporal_triples WHERE source_episode_id IN ({ep_placeholders})
+                    )
+                    """,
+                    target_ep_ids,
+                )
+                tx.conn.execute(
+                    f"DELETE FROM temporal_triples WHERE source_episode_id IN ({ep_placeholders})",
+                    target_ep_ids,
+                )
+                tx.conn.execute(
                     f"DELETE FROM episodic_traces WHERE episode_id IN ({ep_placeholders})",
                     target_ep_ids,
                 )
@@ -2548,3 +3121,258 @@ class SynapseEngine:
                 }
                 for r in rows
             ]
+
+    # ------------------------------------------------------------------
+    # v4.0 REM-Hypothesen & Soft-Delete / TTL-Bereinigung
+    # ------------------------------------------------------------------
+
+    def list_hypotheses(
+        self, status: str | None = "hypothesis", limit: int = 100
+    ) -> list[TemporalSemanticTriple]:
+        if not self._initialized:
+            self.initialize(hydrate=True)
+        with self.storage.read_connection(consistent_snapshot=True) as rconn:
+            if status is not None:
+                rows = rconn.execute(
+                    """
+                    SELECT triple_id, subject, predicate, object, tags_json, functional, negated,
+                           created_at_iso, last_verified_iso, valid_from_iso, valid_to_iso,
+                           expires_at_iso, soft_deleted_at_iso, trust_tier, provenance,
+                           source_episode_id, superseded_by_id, status
+                    FROM temporal_triples
+                    WHERE status = ? AND soft_deleted_at_iso IS NULL
+                    ORDER BY created_at_iso DESC LIMIT ?
+                    """,
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = rconn.execute(
+                    """
+                    SELECT triple_id, subject, predicate, object, tags_json, functional, negated,
+                           created_at_iso, last_verified_iso, valid_from_iso, valid_to_iso,
+                           expires_at_iso, soft_deleted_at_iso, trust_tier, provenance,
+                           source_episode_id, superseded_by_id, status
+                    FROM temporal_triples
+                    WHERE status = 'hypothesis' OR provenance LIKE 'sleep-rem:%'
+                    ORDER BY created_at_iso DESC LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            return [
+                TemporalSemanticTriple(
+                    triple_id=str(r["triple_id"]),
+                    subject=str(r["subject"]),
+                    predicate=str(r["predicate"]),
+                    obj=str(r["object"]),
+                    tags=tuple(str(x) for x in json.loads(r["tags_json"])),
+                    functional=bool(r["functional"]),
+                    negated=bool(r["negated"]),
+                    created_at_iso=str(r["created_at_iso"]),
+                    last_verified_iso=str(r["last_verified_iso"]),
+                    valid_from_iso=str(r["valid_from_iso"]),
+                    valid_to_iso=r["valid_to_iso"],
+                    expires_at_iso=r["expires_at_iso"],
+                    soft_deleted_at_iso=r["soft_deleted_at_iso"],
+                    trust_tier=float(r["trust_tier"]),
+                    provenance=str(r["provenance"]),
+                    source_trace_id=str(r["source_episode_id"]),
+                    superseded_by_id=r["superseded_by_id"],
+                    status=str(r["status"]),  # type: ignore[arg-type]
+                )
+                for r in rows
+            ]
+
+    def approve_hypothesis(
+        self,
+        agent_id: str,
+        triple_id: str,
+        approve: bool = True,
+    ) -> TemporalSemanticTriple:
+        if not self._initialized:
+            self.initialize(hydrate=True)
+
+        policy = self.get_agent_policy(agent_id)
+        if (
+            policy is None
+            or policy.is_quarantined
+            or (
+                not policy.can_reconsolidate
+                and policy.max_trust_bucket.rank < TrustBucket.TRUSTED_INTERNAL.rank
+            )
+        ):
+            self._log_governance_denial(
+                agent_id, "APPROVE_HYPOTHESIS", f"INSUFFICIENT_PRIVILEGES:{triple_id}", target_id=triple_id
+            )
+            raise GovernanceDeniedError(
+                f"Agent {agent_id!r} besitzt keine Supervisor-Berechtigung zur Hypothesen-Freigabe."
+            )
+
+        now_float = self._time_fn()
+        now_int = int(now_float)
+        now_iso = self._now_iso(now_float)
+
+        with self.storage.write_transaction() as tx:
+            row = tx.conn.execute(
+                """
+                SELECT triple_id, subject, predicate, object, tags_json, functional, negated,
+                       created_at_iso, last_verified_iso, valid_from_iso, valid_to_iso,
+                       expires_at_iso, soft_deleted_at_iso, trust_tier, provenance,
+                       source_episode_id, superseded_by_id, status
+                FROM temporal_triples
+                WHERE triple_id = ?
+                """,
+                (triple_id,),
+            ).fetchone()
+            if row is None:
+                raise EpisodeNotFoundError(f"Hypothese {triple_id!r} nicht gefunden.")
+
+            new_status = "active" if approve else "superseded"
+            new_valid_to = None if approve else now_iso
+            new_soft_del = None if approve else now_iso
+            tx.conn.execute(
+                """
+                UPDATE temporal_triples
+                SET status = ?,
+                    last_verified_iso = ?,
+                    valid_to_iso = ?,
+                    soft_deleted_at_iso = ?
+                WHERE triple_id = ?
+                """,
+                (new_status, now_iso, new_valid_to, new_soft_del, triple_id),
+            )
+
+            sup_tags = tuple(str(x) for x in json.loads(row["tags_json"]))
+            src_ep = str(row["source_episode_id"])
+            res_triple = TemporalSemanticTriple(
+                triple_id=str(row["triple_id"]),
+                subject=str(row["subject"]),
+                predicate=str(row["predicate"]),
+                obj=str(row["object"]),
+                tags=sup_tags,
+                functional=bool(row["functional"]),
+                negated=bool(row["negated"]),
+                created_at_iso=str(row["created_at_iso"]),
+                last_verified_iso=now_iso,
+                valid_from_iso=str(row["valid_from_iso"]),
+                valid_to_iso=new_valid_to,
+                expires_at_iso=row["expires_at_iso"],
+                soft_deleted_at_iso=new_soft_del,
+                trust_tier=float(row["trust_tier"]),
+                provenance=str(row["provenance"]),
+                source_trace_id=src_ep,
+                superseded_by_id=row["superseded_by_id"],
+                status=new_status,  # type: ignore[arg-type]
+            )
+
+            if approve:
+                sem_triple = res_triple.to_semantic_triple()
+                sem_sdr = self.encoder.encode(
+                    text=f"{sem_triple.subject} {sem_triple.predicate} {sem_triple.object}",
+                    triples=[sem_triple],
+                )
+                staged_nodes = {n.node_id: n for n in self.semantic_memory.list_nodes()}
+                subj_node, _, _ = self._upsert_semantic_node_from_episode(
+                    tx=tx,
+                    node_label=sem_triple.subject,
+                    ep_id=src_ep,
+                    ep_trust=policy.max_trust_bucket,
+                    ep_bits=sem_sdr.active_bits,
+                    triple_to_attach=sem_triple,
+                    staged_nodes=staged_nodes,
+                    now_int=now_int,
+                )
+                obj_node, _, _ = self._upsert_semantic_node_from_episode(
+                    tx=tx,
+                    node_label=sem_triple.object,
+                    ep_id=src_ep,
+                    ep_trust=policy.max_trust_bucket,
+                    ep_bits=sem_sdr.active_bits,
+                    triple_to_attach=None,
+                    staged_nodes=staged_nodes,
+                    now_int=now_int,
+                )
+                if subj_node is not None and obj_node is not None:
+                    eid = self._semantic_edge_id(subj_node.node_id, sem_triple.predicate, obj_node.node_id)
+                    edge = SemanticEdgeRecord(
+                        edge_id=eid,
+                        source_node_id=subj_node.node_id,
+                        target_node_id=obj_node.node_id,
+                        relation_type=sem_triple.predicate,
+                        weight=0.75,
+                        trust_bucket=policy.max_trust_bucket,
+                        support_episode_ids=tuple(sorted(set([src_ep, *sup_tags]))),
+                        retention_score=1.0,
+                        is_protected=False,
+                    )
+                    self._persist_semantic_edge(tx, edge, add_provenance_ep_ids=(src_ep,))
+
+            self.storage.append_audit_log(
+                tx.conn,
+                agent_id=agent_id,
+                operation=AuditOperation.RECONSOLIDATE,
+                target_id=triple_id,
+                details={"hypothesis_approved": approve, "status": new_status},
+                timestamp=now_int,
+            )
+
+        return res_triple
+
+    def purge_expired_soft_deletes(self, now_iso: str | None = None) -> dict[str, int]:
+        if not self._initialized:
+            self.initialize(hydrate=True)
+
+        eff_now_iso = now_iso or self._now_iso()
+        now_ms = parse_iso_ms(eff_now_iso) or self._now_ms()
+        grace_ms = int(float(self.config.soft_delete_grace_hours) * 3_600_000)
+        cutoff_iso = (
+            dt.datetime.fromtimestamp((now_ms - grace_ms) / 1000.0, tz=dt.timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+        with self.storage.write_transaction() as tx:
+            tt_ttl = tx.conn.execute(
+                "DELETE FROM temporal_triples WHERE expires_at_iso IS NOT NULL AND expires_at_iso <= ?",
+                (eff_now_iso,),
+            ).rowcount
+            tt_soft = tx.conn.execute(
+                "DELETE FROM temporal_triples WHERE soft_deleted_at_iso IS NOT NULL AND soft_deleted_at_iso <= ?",
+                (cutoff_iso,),
+            ).rowcount
+
+            dead_ep_rows = tx.conn.execute(
+                """
+                SELECT e.episode_id, e.trust_bucket, COALESCE(h.ca3_attractor_seed, '[]') AS ca3_seed
+                FROM episodic_traces e
+                LEFT JOIN hippocampal_indices h ON h.episode_id = e.episode_id
+                WHERE (e.expires_at_iso IS NOT NULL AND e.expires_at_iso <= ?)
+                   OR (e.soft_deleted_at_iso IS NOT NULL AND e.soft_deleted_at_iso <= ?)
+                """,
+                (eff_now_iso, cutoff_iso),
+            ).fetchall()
+
+            for r in dead_ep_rows:
+                ep_id = str(r["episode_id"])
+                ca3_bits = [int(b) for b in json.loads(r["ca3_seed"])]
+                tb = TrustBucket(r["trust_bucket"])
+                if ca3_bits:
+                    self.hippocampus.remove_episode_weights(
+                        tx=tx, episode_id=ep_id, ca3_bits=ca3_bits, trust_weight=tb.default_ca3_weight
+                    )
+                tx.after_commit(lambda eid=ep_id: self.working_memory.evict(eid))
+                tx.after_commit(lambda eid=ep_id: self.index.remove(RecordType.EPISODIC, eid))
+
+            ep_deleted = 0
+            if dead_ep_rows:
+                ep_ids = [str(r["episode_id"]) for r in dead_ep_rows]
+                ph = ",".join("?" for _ in ep_ids)
+                ep_deleted = tx.conn.execute(
+                    f"DELETE FROM episodic_traces WHERE episode_id IN ({ph})", ep_ids
+                ).rowcount
+
+        return {
+            "purged_ttl_triples": max(0, int(tt_ttl)),
+            "purged_soft_deleted_triples": max(0, int(tt_soft)),
+            "purged_episodes": max(0, int(ep_deleted)),
+        }
+

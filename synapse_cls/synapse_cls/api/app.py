@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from synapse_cls.core.engine import (
@@ -11,19 +13,37 @@ from synapse_cls.core.engine import (
     RateLimitExceededError,
     SynapseEngine,
 )
+from synapse_cls.core.extensions import (
+    build_agent_briefing,
+    export_knowledge_markdown,
+    list_open_conflicts_detailed,
+    multi_hop_reason,
+    recall_temporal_window,
+    resolve_conflict,
+)
+from synapse_cls.core.formatter import format_memory_output
+from synapse_cls.core.temporal_models import (
+    AgentRolePreset,
+    MemoryPresetConfig,
+    TemporalSemanticTriple,
+)
 from synapse_cls.models import (
     AgentPolicy,
     AuditOperation,
     ConflictLink,
+    ConflictResolutionResult,
     ConflictResolutionState,
     ConsolidationResult,
     ContextMetadata,
+    MultiHopReasoningResult,
+    OpenConflictDetail,
     ProceduralPolicySummary,
     PruningResult,
     RecallResult,
     ReconsolidateResult,
     RememberResult,
     SemanticTriple,
+    TemporalEventRecord,
     TrustBucket,
     UnlearnResult,
 )
@@ -41,6 +61,9 @@ class RememberRequest(BaseModel):
     prev_episode_id: str | None = None
     replay_priority: float = 0.5
     is_protected: bool = False
+    auto_extract: bool = True
+    ttl_seconds: float | None = Field(default=None, gt=0.0)
+    role_preset: AgentRolePreset | str | None = None
 
 
 class RecallRequest(BaseModel):
@@ -49,6 +72,9 @@ class RecallRequest(BaseModel):
     triples: list[SemanticTriple] | None = None
     context: ContextMetadata | None = None
     top_k: int = Field(default=5, ge=1, le=100)
+    include_history: bool = False
+    output_format: Literal["auto", "markdown", "yaml", "json", "toon"] | None = None
+    format_purpose: str = "rules_or_briefing"
 
 
 class ReconsolidateRequest(BaseModel):
@@ -89,13 +115,49 @@ class AgentPolicyUpdateRequest(BaseModel):
     rate_limit_per_min: int | None = Field(default=None, ge=0)
 
 
+class MultiHopReasonRequest(BaseModel):
+    query_text: str | None = None
+    symbols: list[str] | None = None
+    max_hops: int = Field(default=3, ge=1, le=5)
+    min_edge_weight: float = Field(default=0.25, ge=0.0, le=1.0)
+    max_paths: int = Field(default=10, ge=1, le=50)
+
+
+class ConflictResolveRequest(BaseModel):
+    agent_id: str
+    conflict_id: str
+    decision: Literal[
+        "keep_existing_quarantine_new",
+        "accept_new_reconsolidate",
+        "keep_both_separate",
+    ]
+    confirmed_triples: list[SemanticTriple] | None = None
+
+
+class PresetUpdateRequest(BaseModel):
+    preset_name: Literal["synapse_cls", "mem0_add_update", "graphiti_bitemporal", "letta_sleep"]
+    auto_supersede_functional: bool | None = None
+    keep_invalidated_history: bool | None = None
+    recency_half_life_hours: float | None = Field(default=None, gt=0.0)
+    enable_sleep_llm: bool | None = None
+    sleep_idle_seconds: int | None = Field(default=None, ge=1)
+    soft_delete_grace_hours: float | None = Field(default=None, ge=0.0)
+    output_format: Literal["auto", "markdown", "yaml", "json", "toon"] | None = None
+
+
+class HypothesisReviewRequest(BaseModel):
+    agent_id: str
+    approve: bool = True
+
+
 def create_app(engine: SynapseEngine) -> FastAPI:
-    app = FastAPI(title="SYNAPSE-CLS API", version="0.1.0")
+    app = FastAPI(title="SYNAPSE-CLS API", version="4.0.0")
 
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
+            "preset": engine.config.preset.name,
             "indexed_entries": len(engine.index),
             "working_memory_slots": len(engine.working_memory),
             "ca3_active_episodes": engine.hippocampus.active_episode_count(),
@@ -119,11 +181,16 @@ def create_app(engine: SynapseEngine) -> FastAPI:
                 prev_episode_id=req.prev_episode_id,
                 replay_priority=req.replay_priority,
                 is_protected=req.is_protected,
+                auto_extract=req.auto_extract,
+                ttl_seconds=req.ttl_seconds,
+                role_preset=req.role_preset,
             )
         except RateLimitExceededError as exc:
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except GovernanceDeniedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/recall", response_model=RecallResult)
     def recall(req: RecallRequest) -> RecallResult:
@@ -133,6 +200,9 @@ def create_app(engine: SynapseEngine) -> FastAPI:
             triples=req.triples,
             context=req.context,
             top_k=req.top_k,
+            include_history=req.include_history,
+            output_format=req.output_format,
+            format_purpose=req.format_purpose,
         )
 
     @app.post("/reconsolidate", response_model=ReconsolidateResult)
@@ -222,5 +292,169 @@ def create_app(engine: SynapseEngine) -> FastAPI:
             )
         except GovernanceDeniedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # v4.0 Kognitive Erweiterungen & Adaptiver Formatter
+    # ------------------------------------------------------------------
+
+    @app.get("/api/timeline", response_model=list[TemporalEventRecord])
+    def timeline(
+        start_ts: int = Query(...),
+        end_ts: int = Query(...),
+        location: str | None = Query(default=None),
+        include_quarantined: bool = Query(default=False),
+        limit: int = Query(default=25, ge=1, le=250),
+    ) -> list[TemporalEventRecord]:
+        return recall_temporal_window(
+            engine,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            location=location,
+            include_quarantined=include_quarantined,
+            limit=limit,
+        )
+
+    @app.post("/api/reason", response_model=MultiHopReasoningResult)
+    def reason(req: MultiHopReasonRequest) -> MultiHopReasoningResult:
+        return multi_hop_reason(
+            engine,
+            query_text=req.query_text,
+            symbols=req.symbols,
+            max_hops=req.max_hops,
+            min_edge_weight=req.min_edge_weight,
+            max_paths=req.max_paths,
+        )
+
+    @app.get("/api/conflicts/detailed", response_model=list[OpenConflictDetail])
+    def conflicts_detailed(
+        limit: int = Query(default=50, ge=1, le=500),
+    ) -> list[OpenConflictDetail]:
+        return list_open_conflicts_detailed(engine, limit=limit)
+
+    @app.post("/api/conflicts/resolve", response_model=ConflictResolutionResult)
+    def resolve_memory_conflict(req: ConflictResolveRequest) -> ConflictResolutionResult:
+        try:
+            return resolve_conflict(
+                engine,
+                agent_id=req.agent_id,
+                conflict_id=req.conflict_id,
+                decision=req.decision,
+                confirmed_triples=req.confirmed_triples,
+            )
+        except GovernanceDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except EpisodeNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/briefing", response_class=PlainTextResponse)
+    def briefing(max_chars: int = Query(default=2400, ge=64, le=32000)) -> PlainTextResponse:
+        return PlainTextResponse(build_agent_briefing(engine, max_chars=max_chars))
+
+    @app.get("/api/export/markdown")
+    def export_markdown() -> Response:
+        md = export_knowledge_markdown(engine)
+        return Response(
+            content=md,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="synapse_knowledge.md"'},
+        )
+
+    @app.get("/preset", response_model=MemoryPresetConfig)
+    def get_preset() -> MemoryPresetConfig:
+        return engine.config.preset
+
+    @app.post("/preset", response_model=MemoryPresetConfig)
+    def set_preset(req: PresetUpdateRequest) -> MemoryPresetConfig:
+        try:
+            return engine.set_memory_preset(
+                req.preset_name,
+                auto_supersede_functional=req.auto_supersede_functional,
+                keep_invalidated_history=req.keep_invalidated_history,
+                recency_half_life_hours=req.recency_half_life_hours,
+                enable_sleep_llm=req.enable_sleep_llm,
+                sleep_idle_seconds=req.sleep_idle_seconds,
+                soft_delete_grace_hours=req.soft_delete_grace_hours,
+                output_format=req.output_format,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/hypotheses", response_model=list[TemporalSemanticTriple])
+    def list_hypotheses(
+        status: str | None = Query(default="hypothesis"),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> list[TemporalSemanticTriple]:
+        return engine.list_hypotheses(status=status, limit=limit)
+
+    @app.post("/api/hypotheses/{triple_id}/review", response_model=TemporalSemanticTriple)
+    def review_hypothesis(triple_id: str, req: HypothesisReviewRequest) -> TemporalSemanticTriple:
+        try:
+            return engine.approve_hypothesis(
+                agent_id=req.agent_id,
+                triple_id=triple_id,
+                approve=req.approve,
+            )
+        except GovernanceDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except EpisodeNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/formatted-export")
+    def formatted_export(
+        format: Literal["auto", "markdown", "yaml", "json", "toon"] = Query(default="auto"),
+        purpose: str = Query(default="rules_or_briefing"),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        if not engine._initialized:
+            engine.initialize(hydrate=True)
+        now_iso = engine._now_iso()
+        triples: list[TemporalSemanticTriple] = []
+        with engine.storage.read_connection(consistent_snapshot=True) as rconn:
+            rows = rconn.execute(
+                """
+                SELECT triple_id, subject, predicate, object, tags_json, functional, negated,
+                       created_at_iso, last_verified_iso, valid_from_iso, valid_to_iso,
+                       expires_at_iso, soft_deleted_at_iso, trust_tier, provenance,
+                       source_episode_id, superseded_by_id, status
+                FROM temporal_triples
+                WHERE status = 'active'
+                  AND soft_deleted_at_iso IS NULL
+                  AND (expires_at_iso IS NULL OR expires_at_iso > ?)
+                ORDER BY valid_from_iso DESC
+                LIMIT ?
+                """,
+                (now_iso, limit),
+            ).fetchall()
+            for r in rows:
+                triples.append(
+                    TemporalSemanticTriple(
+                        triple_id=str(r["triple_id"]),
+                        subject=str(r["subject"]),
+                        predicate=str(r["predicate"]),
+                        obj=str(r["object"]),
+                        tags=tuple(str(x) for x in json.loads(r["tags_json"])),
+                        functional=bool(r["functional"]),
+                        negated=bool(r["negated"]),
+                        created_at_iso=str(r["created_at_iso"]),
+                        last_verified_iso=str(r["last_verified_iso"]),
+                        valid_from_iso=str(r["valid_from_iso"]),
+                        valid_to_iso=r["valid_to_iso"],
+                        expires_at_iso=r["expires_at_iso"],
+                        soft_deleted_at_iso=r["soft_deleted_at_iso"],
+                        trust_tier=float(r["trust_tier"]),
+                        provenance=str(r["provenance"]),
+                        source_trace_id=str(r["source_episode_id"]),
+                        superseded_by_id=r["superseded_by_id"],
+                        status=str(r["status"]),  # type: ignore[arg-type]
+                    )
+                )
+        if not triples:
+            fallback: list[SemanticTriple] = []
+            for node in engine.semantic_memory.list_nodes():
+                fallback.extend(node.canonical_triples)
+            return format_memory_output(fallback[:limit], mode=format, purpose=purpose)
+        return format_memory_output(triples, mode=format, purpose=purpose)
 
     return app

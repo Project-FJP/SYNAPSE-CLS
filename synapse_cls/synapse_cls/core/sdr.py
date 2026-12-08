@@ -48,6 +48,31 @@ def unpack_bits(sdr_blob: bytes, total_bits: int = 8192) -> np.ndarray:
     return np.flatnonzero(unpacked).astype(np.uint16)
 
 
+def sdr_jaccard_overlap(
+    bits_a: Sequence[int] | set[int] | np.ndarray,
+    bits_b: Sequence[int] | set[int] | np.ndarray,
+) -> float:
+    """Berechnet die Jaccard-Überlappung |A ∩ B| / |A ∪ B| zweier aktiver SDR-Bitmengen."""
+    set_a = {int(b) for b in (bits_a.tolist() if isinstance(bits_a, np.ndarray) else bits_a)}
+    set_b = {int(b) for b in (bits_b.tolist() if isinstance(bits_b, np.ndarray) else bits_b)}
+    union_len = len(set_a | set_b)
+    if union_len == 0:
+        return 0.0
+    return len(set_a & set_b) / float(union_len)
+
+
+def sdr_recall_overlap(
+    query_bits: Sequence[int] | set[int] | np.ndarray,
+    target_bits: Sequence[int] | set[int] | np.ndarray,
+) -> float:
+    """Berechnet den Abruf-Overlap |Q ∩ T| / |Q| zweier aktiver SDR-Bitmengen."""
+    set_q = {int(b) for b in (query_bits.tolist() if isinstance(query_bits, np.ndarray) else query_bits)}
+    if not set_q:
+        return 0.0
+    set_t = {int(b) for b in (target_bits.tolist() if isinstance(target_bits, np.ndarray) else target_bits)}
+    return len(set_q & set_t) / float(len(set_q))
+
+
 @runtime_checkable
 class FeatureVectorizer(Protocol):
     @property
@@ -276,10 +301,21 @@ class SDREncoder:
             personalization=b"SYN_SYM1",
         )
 
-    def encode_semantic(self, text: str | None) -> np.ndarray:
-        if not text or not text.strip():
+    def encode_semantic(
+        self,
+        text: str | None,
+        aliases: Sequence[str] | None = None,
+    ) -> np.ndarray:
+        if (not text or not text.strip()) and not aliases:
             return np.empty(0, dtype=np.uint16)
-        feature_vec = self.vectorizer.vectorize(text)
+        from synapse_cls.core.fast_extractor import expand_aliases
+
+        words = _WORD_RE.findall((text or "").lower())
+        auto_aliases = expand_aliases(words)
+        merged_aliases = list(dict.fromkeys([*(aliases or ()), *auto_aliases]))
+        alias_suffix = " ".join(al.replace(":", "_") for al in merged_aliases)
+        combined = f"{text or ''} {alias_suffix}".strip()
+        feature_vec = self.vectorizer.vectorize(combined)
         return self.fly_hash.project(feature_vec)
 
     def _extract_context_tokens(self, context: ContextMetadata | None) -> list[str]:
@@ -336,9 +372,17 @@ class SDREncoder:
         symbols: Sequence[str] | Mapping[str, Any] | None = None,
         triples: Sequence[SemanticTriple] | None = None,
         context: ContextMetadata | None = None,
+        aliases: Sequence[str] | None = None,
     ) -> SDREncodingResult:
+        sym_aliases: list[str] = list(aliases or ())
+        if symbols is not None and not isinstance(symbols, Mapping):
+            for item in symbols:
+                s = str(item)
+                if s.lower().startswith("alias:"):
+                    sym_aliases.append(s)
+
         sym_bits = self.encode_symbols(text=text, symbols=symbols, triples=triples)
-        sem_bits = self.encode_semantic(text=text)
+        sem_bits = self.encode_semantic(text=text, aliases=sym_aliases or None)
         ctx_bits = self.encode_context(context=context)
 
         if sym_bits.size or sem_bits.size or ctx_bits.size:

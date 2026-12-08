@@ -1,0 +1,247 @@
+Hier ist die **sauber fusionierte, widerspruchsfreie Master-Anleitungsreihe für Google AI Studio**.
+
+Beide Stränge greifen jetzt nahtlos ineinander, ohne dass Dateien doppelt umgeschrieben werden oder Konflikte zwischen v4.0-Modellen und kognitiven Erweiterungen entstehen:
+* **Schicht 1 (Prompt 1–3):** Temporale Datenmodelle, SQLite-Migration, System-1-Extraktor (`< 1 ms`) und 4-Phasen-Schlaf-Pipeline (System 2).
+* **Schicht 2 (Prompt 4–5):** Kognitive Fähigkeiten (`extensions.py`: Timeline, Multi-Hop, Conflict Resolver, Briefing/Obsidian-Export), adaptiver Token-Formatter (`formatter.py`) sowie alle FastAPI- und MCP-Schnittstellen.
+* **Schicht 3 (Prompt 6–8):** Kombinierte automatisierte Test-Suites, optionales React/Vite-UI und das finale Architektur- & Migrations-Audit.
+
+---
+
+### Empfohlene Einstellungen in Google AI Studio
+* **Modell:** Gemini 2.5 Pro (oder neueres Pro-Reasoning-Modell)
+* **Temperature:** `0.1` (garantiert konsistente Pydantic-/SQLite-Typen ohne API-Abweichungen)
+* **Ablauf:** `Anweisung 0` ins Feld **System Instructions** → `synapse_cls.zip` (bzw. alle Dateien aus `synapse_cls/`) hochladen → danach **Prompt 1 bis 8** einzeln nacheinander im selben Chat ausführen.
+
+---
+
+## Anweisung 0: System Instructions (oben ins Feld „System Instructions“ kopieren)
+
+```text
+Du bist ein Senior Cognitive Systems & Full-Stack Architect. Du erweiterst die bestehende Codebasis von SYNAPSE-CLS (Python 3.12+, NumPy, Pydantic v2, SQLite im WAL-Modus, FastAPI, MCP) um die v4.0-Fähigkeiten und kognitiven Erweiterungen.
+
+Verbindliche Architektur-Regeln:
+1. Analysiere zuerst exakt die bereitgestellten Paketdateien (`synapse_cls/config.py`, `models.py`, `core/storage.py`, `core/sdr.py`, `core/index.py`, `core/semantic.py`, `core/hippocampus.py`, `core/procedural.py`, `core/engine.py`, `api/app.py`, `mcp/server.py`).
+2. Verwende NIEMALS veraltete v2.1- oder Entwurfs-Symbole (`SymbolCodebook`, `VerificationStatus`, `update_plasticity`, `hms.traces`, `tr.obj`, `synapse_server.py`, `semantic_flyhash`). Nutze ausschließlich die reale `SynapseEngine`-, `SQLiteWALManager`-, `SDREncoder`-, `InvertedSDRIndex`- und `TrustBucket`-Paketstruktur unter `synapse_cls/`.
+3. Wahrheits-, Transaktions- & Governance-Regeln:
+   - Persistenz-Wahrheit liegt in `synapse.db` (SQLite-WAL). Parallele Lesevorgänge laufen über `storage.read_connection(consistent_snapshot=True)` (niemals Write-Locking).
+   - Schreibvorgänge laufen über `storage.write_transaction()` mit `tx.after_commit(...)` für RAM-Mutationen (Write-Through-Konsistenz) und `tx.savepoint(...)` für den 4-%-Schutzschalter.
+   - Beachte strikt alle SQLite-`CHECK`-Constraints (`conflict_links.resolution_state IN ('OPEN','RECONSOLIDATED','REJECTED')`, `episodic_traces.status IN ('ACTIVE','QUARANTINED','CORRUPTED')`, `temporal_triples.status IN ('active','superseded','hypothesis','quarantined')`).
+   - `UNTRUSTED_READER` / `UNVERIFIED_CHAT` darf niemals höheres Vertrauen überschreiben oder `auto_supersede` auf `TRUSTED_INTERNAL`/`VERIFIED_AGENT` auslösen.
+   - `QUARANTINED`- und `CORRUPTED`-Einträge bleiben von Schlaf, Konsolidierung und produktivem Abruf strikt ausgeschlossen; jede Hash-Prüfung nutzt `compute_episode_content_hash`.
+4. Schreibe vollständigen, strikt typisierten Code ohne `TODO`-Kommentare oder gekürzte Platzhalter. Gib alle neuen Dateien vollständig und bei Änderungen an bestehenden Dateien direkt anwendbare vollständige Dateien oder exakte Patches aus.
+```
+
+---
+
+## Anweisung 1: Prompt 1 – Fundamente: Temporale Modelle, Presets, Ergebnis-Typen & SQLite-Migration
+
+*(Vor diesem Prompt `synapse_cls.zip` bzw. die Core-Dateien in den Chat hochladen.)*
+
+```text
+Setze im ersten Schritt das gemeinsame Daten- und Datenbank-Fundament für alle neuen Fähigkeiten um:
+
+1. **Neue Datei `synapse_cls/core/temporal_models.py`:**
+   - Implementiere `utc_now_iso()`, `utc_now_ms()`, `iso_after_seconds(seconds, base_iso=None)` und `recency_weight(created_at_ms, now_ms, half_life_hours=168.0)`.
+   - Implementiere `AgentRolePreset` (`UNTRUSTED_READER`, `WORKER`, `SUPERVISOR`), `ROLE_DEFAULTS`, `CANONICAL_PREDICATES` (inkl. `functional: bool` und `inverse`) sowie `MemoryPresetConfig` (`synapse_cls`, `mem0_add_update`, `graphiti_bitemporal`, `letta_sleep` inkl. `from_preset(...)`, `auto_supersede_functional`, `keep_invalidated_history`, `recency_half_life_hours`, `enable_sleep_llm`, `sleep_idle_seconds`, `soft_delete_grace_hours`, `output_format`).
+   - Implementiere `TemporalSemanticTriple` (`triple_id`, `subject`, `predicate`, `obj`, `tags`, `functional`, `negated`, `created_at_iso`, `last_verified_iso`, `valid_from_iso`, `valid_to_iso`, `expires_at_iso`, `soft_deleted_at_iso`, `trust_tier`, `provenance`, `source_trace_id`, `superseded_by_id`, `status`). Biete eine Property/Konvertierung zu `object` bzw. `SemanticTriple`, damit bestehende Module bruchfrei bleiben.
+   - Ergänze eine explizite Mapping-Funktion zwischen `AgentRolePreset` und `TrustBucket` / `agent_policies` (`UNTRUSTED_READER -> UNVERIFIED_CHAT + force_quarantine`, `WORKER -> VERIFIED_AGENT`, `SUPERVISOR -> TRUSTED_INTERNAL + can_sleep + can_unlearn`).
+
+2. **Erweiterung von `synapse_cls/models.py` & `synapse_cls/config.py`:**
+   - Ergänze in `models.py` die Pydantic-v2-Modelle für die kognitiven Erweiterungen: `TemporalEventRecord`, `ReasoningPathRecord`, `MultiHopReasoningResult`, `OpenConflictDetail` und `ConflictResolutionResult`.
+   - Integriere in `config.py` `preset: MemoryPresetConfig = Field(default_factory=MemoryPresetConfig)` sowie `SynapseConfig.from_preset(...)` (inkl. `soft_delete_grace_hours`, `recency_half_life_hours`, `default_output_format`).
+
+3. **Idempotente Schema-Migration in `synapse_cls/core/storage.py`:**
+   - Ergänze im DDL sowie über eine sichere `PRAGMA table_info`-Migration für bestehende `synapse.db`-Dateien:
+     - Auf `episodic_traces`: Spalten `version INTEGER NOT NULL DEFAULT 1`, `expires_at_iso TEXT`, `soft_deleted_at_iso TEXT` und `role_preset TEXT DEFAULT 'worker'`.
+     - Neue Tabelle `temporal_triples` (`triple_id PRIMARY KEY`, `subject`, `predicate`, `object`, `tags_json`, `functional`, `negated`, `created_at_iso`, `last_verified_iso`, `valid_from_iso`, `valid_to_iso`, `expires_at_iso`, `soft_deleted_at_iso`, `trust_tier`, `provenance`, `source_episode_id` mit `FOREIGN KEY (source_episode_id) REFERENCES episodic_traces(episode_id) ON DELETE CASCADE`, `superseded_by_id`, `status CHECK(status IN ('active','superseded','hypothesis','quarantined'))`) plus Indizes auf `(subject, predicate, status)` und `(valid_from_iso, valid_to_iso)`.
+
+Gib die vollständigen Dateien `synapse_cls/core/temporal_models.py`, `synapse_cls/models.py`, `synapse_cls/config.py` und `synapse_cls/core/storage.py` aus.
+```
+
+---
+
+## Anweisung 2: Prompt 2 – System 1: Deterministischer Extraktor, SDR-Utilities, Graph-Helper & `encode_episode`
+
+```text
+Implementiere auf Basis von Prompt 1 nun den schnellen System-1-Pfad (< 1 ms, ohne LLM) sowie die benötigten SDR- und Graph-Hilfsmethoden:
+
+1. **Neue Datei `synapse_cls/core/fast_extractor.py`:**
+   - Implementiere `DeterministicExtractor`, `ExtractionResult`, `DOMAIN_ALIASES`, `ENV_IGNORE`, `OBJECT_STOPLIST`, `SUBJECT_IGNORE` und die vorkompilierten Regeln (`RE_PORT`, `RE_IP`, `RE_URL`, `RE_TICKET`, `RE_ENV`, `RE_VERSION`, `RE_PATH`, `RE_SERVICE`, `RULE_PORT`, `RULE_TECH`, `RULE_REPLACES`, `RULE_LOCATED`, `RULE_OWNS`, `RULE_KV`) mit `MAX_INPUT_CHARS = 8192`.
+   - Stelle alle Edge-Case-Garantien sicher:
+     - IPs vor Versionen extrahieren und maskieren (`10.0.0.5` darf niemals `version:10.0.0` erzeugen).
+     - Port-Regel vor Tech-Regel inkl. „statt“/„instead of“ (`superseded_hints`) und Span-Overlap-Schutz.
+     - Negations-Erkennung (`no_longer_uses`, `negated=True`).
+     - `env` nur mit Unterstrich oder `$` (kein `AUTH` aus `AUTH-123`), `path` nur mit `/`, `./`, `~/` oder Dateiendung (kein `tcp/ip` oder `und/oder`), `has_value` nur mit `=` / `->` (kein `:` wegen `12:30`).
+     - Original-Case für Output-Werte erhalten; `casefold()` nur für Deduplizierung; Unicode `\w` und bis zu 2 Subjekt-Tokens unterstützen.
+     - `expand_aliases()` (`db <-> postgres/sqlite`, `k8s <-> kubernetes`, `auth <-> jwt`, `cooling <-> kühlkreislauf`) und optionale TTL-Berechnung (`ttl_seconds` -> `expires_at_iso` via `iso_after_seconds`).
+
+2. **Erweiterungen in `synapse_cls/core/sdr.py` & `synapse_cls/core/semantic.py`:**
+   - Ergänze in `sdr.py` `sdr_jaccard_overlap(bits_a, bits_b) -> float` und `sdr_recall_overlap(query_bits, target_bits) -> float` und stelle sicher, dass `alias:*`-Tokens in den Semantik-/Symbol-Subraum einfließen können.
+   - Ergänze in `semantic.py` `NeocorticalSemanticMemory.get_outgoing_edges(node_id: str) -> list[SemanticEdgeRecord]` (filtert `e.source_node_id == node_id`).
+
+3. **Integration in `SynapseEngine.encode_episode` (`synapse_cls/core/engine.py`):**
+   - Bei `auto_extract=True` (Standard, wenn Text ohne vollständige Tripel/Symbole übergeben wird): reiche Symbole, Aliase und `TemporalSemanticTriple`s über `DeterministicExtractor` an.
+   - Persistiere `TemporalSemanticTriple`s transaktional in `temporal_triples` und inkrementiere `episodic_traces.version` bei Updates sauber.
+   - Setze `auto_supersede_functional`: Wenn ein aktives funktionales Alt-Tripel `(subject, predicate)` mit gleicher/niedrigerer `trust_tier` existiert (oder über `superseded_hints`), schließe das Alt-Tripel bei `keep_invalidated_history=True` bi-temporal (`valid_to_iso = now_iso`, `status = 'superseded'`, `superseded_by_id = new_id`) ab; bei `False` markiere es mit `soft_deleted_at_iso`.
+   - Erzwinge bei `role_preset == UNTRUSTED_READER` (`force_quarantine=True`) den Status `'QUARANTINED'` / `'quarantined'`, ohne bestehende Fakten anzutasten.
+
+Gib `synapse_cls/core/fast_extractor.py`, die vollständigen aktualisierten `sdr.py` & `semantic.py` sowie den klaren Update-Patch (oder die vollständige Methode) für `encode_episode` in `engine.py` aus.
+```
+
+---
+
+## Anweisung 3: Prompt 3 – System 2: 4-Phasen-Schlaf-Pipeline (`sleep_pipeline.py`) & Konsolidierung
+
+```text
+Implementiere jetzt den komplexen System-2-Schlafpfad (`SafeMultiPhaseSleepPipeline`), der sowohl isoliert per Mock-LLM als auch transaktional innerhalb von `SynapseEngine.consolidate_and_replay` läuft:
+
+1. **Neue Datei `synapse_cls/core/sleep_pipeline.py`:**
+   - Implementiere `SleepLLMClient` (Protocol), `OllamaSleepClient` (`/api/chat` mit `format=json_schema`, `temperature=0`, Timeout), `ClaudeHaikuSleepClient` (Anthropic Messages API über `ANTHROPIC_API_KEY`, robuste Markdown-Fence-Entfernung), `SLEEP_OUTPUT_SCHEMA`, `SleepEpisodeInput`, `SleepCycleResult` und `SafeMultiPhaseSleepPipeline`.
+   - Implementiere alle 4 Schlafphasen mit striktem Injection- und Konsistenzschutz:
+     - **Filter:** `status == 'quarantined'` und Episoden mit fehlgeschlagenem `check_version(ep_id, version)` (Optimistic Locking) sofort überspringen.
+     - **Phase 1 (NREM – Nach-Extraktion):** Batch-ID-Prüfung, `CANONICAL_PREDICATES`-Whitelist, Token-Grounding-Check (`_is_grounded(subj, raw_text)` & `_is_grounded(obj, raw_text)`), strikte Trust-Vererbung von der Quellepisode (`ep.trust_tier`) und Provenienz `sleep:<model>@<prompt_version>:<cycle_id>`.
+     - **Phase 2 (Triage & Bi-Temporales Auto-Supersede):** Deterministisch nur bei `functional=True`, `negated=False`, `new_triple.trust_tier >= old.trust_tier` und `valid_from_iso >= old.valid_from_iso`.
+     - **Phase 3 (REM – Hypothesenbildung):** Akzeptiert abstrahierte Regeln nur ab `>= 3` unabhängigen Beleg-Episoden und gültigem Whitelist-Prädikat; speichert sie strikt als `status="hypothesis"` für Human-in-the-Loop-Freigabe.
+     - **Phase 4 (Guarded Soft-Delete & 4-%-Schutzschalter):** Misst `baseline_error` VORHER; setzt bei `not keep_invalidated_history` nur `soft_deleted_at_iso`; prüft `post_error` NACHHER und löst bei `error_delta > max_error_increase` einen vollständigen Rollback inklusive `rebuild_ram_index` aus.
+
+2. **Integration in `SynapseEngine` (`synapse_cls/core/engine.py`):**
+   - Erweitere `consolidate_and_replay` um optionales `sleep_llm: SleepLLMClient | None = None`:
+     - Lade unkonsolidierte aktive Episoden inkl. `version` aus `episodic_traces`.
+     - Führe die 4 Phasen innerhalb von `with self.storage.write_transaction() as tx:` und `with tx.savepoint("sleep_v4_cycle"):` aus.
+     - Prüfe vor jedem Schreibvorgang im Savepoint die aktuelle DB-`version` (Optimistic Locking); bei Savepoint-Rollback bleiben DB und RAM-Index via `tx.after_commit(...)` unverändert.
+   - Ergänze `approve_hypothesis(agent_id: str, triple_id: str, approve: bool)` (prüft Governance/Supervisor-Recht; schaltet `hypothesis` auf `active` oder `superseded`/gelöscht) sowie `purge_expired_soft_deletes(now_iso: str | None = None)` (bereinigt abgelaufene TTLs `expires_at_iso <= now_iso` und Soft-Deletes nach Ablauf von `soft_delete_grace_hours`).
+
+Gib `synapse_cls/core/sleep_pipeline.py` vollständig sowie die aktualisierten Methoden in `synapse_cls/core/engine.py` aus.
+```
+
+---
+
+## Anweisung 4: Prompt 4 – Kognitive Erweiterungen (`synapse_cls/core/extensions.py`)
+
+```text
+Implementiere nun die 4 kognitiven End-User-Fähigkeiten in `synapse_cls/core/extensions.py` vollständig auf der realen `SynapseEngine` + `SQLiteWALManager`-Architektur:
+
+1. **Temporal Reasoning (`recall_temporal_window`):**
+   - Signatur: `recall_temporal_window(engine: SynapseEngine, start_ts: int, end_ts: int, location: str | None = None, include_quarantined: bool = False, limit: int = 25) -> list[TemporalEventRecord]`.
+   - Lies über `engine.storage.read_connection(consistent_snapshot=True)` alle Episoden im Zeitfenster (`COALESCE(json_extract(e.context_meta_json, '$.timestamp'), e.created_at) BETWEEN ? AND ?`), optional gefiltert nach `location` (`json_extract(e.context_meta_json, '$.location')`).
+   - Schließe `CORRUPTED` (und standardmäßig `QUARANTINED`) sowie abgelaufene/soft-gelöschte Spuren aus.
+   - Verifiziere nach dem Lesen jedes Treffers den SHA-256-Hash über `compute_episode_content_hash` (ohne einen Write-Lock im Read-Block zu halten!). Bei Mismatch: Treffer verwerfen und über `engine._quarantine_corrupted_episodes(...)` sperren.
+   - Sortiere chronologisch nach `(event_timestamp, created_at)`, hänge zugeordnete aktive `temporal_triples` an und verknüpfe `prev_episode_id` / `next_episode_id` aus `hippocampal_indices` als `sequence_chain`.
+
+2. **Multi-Hop-Schlussfolgern (`multi_hop_reason`):**
+   - Signatur: `multi_hop_reason(engine: SynapseEngine, query_text: str | None = None, symbols: Sequence[str] | None = None, max_hops: int = 3, min_edge_weight: float = 0.25, max_seeds: int = 4, max_paths: int = 10) -> MultiHopReasoningResult`.
+   - Codiere die Anfrage per `engine.encoder.encode(...)` und suche per `engine.index.query(..., record_type=RecordType.SEMANTIC)` die Top-Seed-Knoten.
+   - Führe eine zyklusfreie BFS-/Spreading-Activation-Suche bis `max_hops` über `SemanticMemory.get_outgoing_edges(node_id)` (`edge.weight >= min_edge_weight`, `visited_node_ids`) durch.
+   - Berechne pro Pfad: `hops`, lesbare Kette (`A --[relation (0.85)]--> B`), `path_score`, `min_trust_bucket` (schwächstes `TrustBucket` entlang aller beteiligten Knoten/Kanten) und `end_triples`.
+
+3. **Human-in-the-Loop Konflikt-Auflösung (`list_open_conflicts_detailed` & `resolve_conflict`):**
+   - `list_open_conflicts_detailed(engine)` verknüpft `conflict_links` (`resolution_state = 'OPEN'`) mit den beteiligten `episodic_traces` bzw. `semantic_nodes` inkl. Zusammenfassung, Tripeln, `trust_bucket` und `location`.
+   - `resolve_conflict(engine, agent_id, conflict_id, decision: Literal["keep_existing_quarantine_new", "accept_new_reconsolidate", "keep_both_separate"], confirmed_triples=None) -> ConflictResolutionResult`:
+     - Prüfe Governance-Rechte (`agent_policies`: `SYSTEM_UI` oder `can_reconsolidate = 1`, keine Quarantäne; sonst `GovernanceDeniedError`).
+     - `"keep_existing_quarantine_new"`: `new_episode_id` in `episodic_traces` auf `status = 'QUARANTINED'`, zugehörige `temporal_triples` auf `'quarantined'`, `hippocampal_indices.replay_priority = 0.0`, RAM-Index & Working Memory bereinigen, `conflict_links.resolution_state = 'REJECTED'`, im `audit_log` protokollieren.
+     - `"accept_new_reconsolidate"`: Nutze `engine.reconsolidate(...)` für kontrollierte Aktualisierung (behandelt sauber sowohl `episode_id` als auch `semantic_node` als Ziel) und setze `conflict_links.resolution_state = 'RECONSOLIDATED'`.
+     - `"keep_both_separate"`: Beide Spuren bleiben `ACTIVE`, `conflict_links.resolution_state = 'RECONSOLIDATED'`, explizite Trennungsentscheidung ins `audit_log`.
+
+4. **Proaktives Agenten-Briefing & Markdown/Obsidian-Export (`build_agent_briefing` & `export_knowledge_markdown`):**
+   - `build_agent_briefing(engine, max_chars=2400) -> str`: Hart auf `max_chars` begrenztes Briefing mit System-Stats, offenen Konflikten, Top-Fakten mit `TRUSTED_INTERNAL` und Top-Routinen aus `BasalGangliaProceduralMemory`.
+   - `export_knowledge_markdown(engine) -> str`: Exportiert aktive `semantic_nodes`, `semantic_edges` (inkl. `[[Wikilink]]`), aktive/bi-temporale `temporal_triples`, `TrustBucket`, `support_count` und `procedural_policies`.
+
+Gib die vollständige Datei `synapse_cls/core/extensions.py` inklusive Exporten in `core/__init__.py` und `__init__.py` aus.
+```
+
+---
+
+## Anweisung 5: Prompt 5 – Adaptiver Formatter, Zeit-Scoring & API/MCP-Adapter
+
+```text
+Implementiere nun den effektiven Token-Formatter, vervollständige das zeitbewusste Recall-Scoring in `engine.py` und verbinde alle neuen Funktionen in `api/app.py` und `mcp/server.py` (ohne bestehende Endpunkte zu brechen):
+
+1. **Neue Datei `synapse_cls/core/formatter.py`:**
+   - Implementiere `count_tokens_approx(text)` (`tiktoken` `cl100k_base` falls vorhanden, sonst `max(1, math.ceil(len(text) / 3.6))`), `to_json`, `to_markdown`, `to_yaml`, `to_toon` und `format_memory_output(triples, mode="auto", purpose="rules_or_briefing")`.
+   - Bei `mode="auto"`: `tool_call -> json`, `nested_config -> yaml`, `uniform_table` (ab `>= 5` Tripeln) -> Format mit minimaler gemessener Tokenzahl aus `(json, markdown, yaml, toon)`, sonst minimales Format aus `(markdown, yaml, json)`. Rückgabe enthält `{format, tokens, json_baseline_tokens, token_savings_vs_json_pct, content}`.
+
+2. **Zeitbewusstes Recall-Scoring in `SynapseEngine.retrieve_and_reconstruct` (`synapse_cls/core/engine.py`):**
+   - Schließe abgelaufene TTLs (`expires_at_iso <= now_iso`), Soft-Deletes (`soft_deleted_at_iso IS NOT NULL`) sowie `status IN ('superseded', 'hypothesis', 'quarantined')` im Standard-Abruf aus; ergänze optional `include_history: bool = False` für Zeitreisen im `graphiti_bitemporal`-Modus.
+   - Gewichte Kandidaten-Scores mit `recency_weight(created_at_ms, now_ms, half_life_hours=self.config.preset.recency_half_life_hours)`.
+
+3. **`synapse_cls/api/app.py` (FastAPI-REST-Adapter):**
+   Ergänze strikt typisierte Endpunkte (`403` bei `GovernanceDeniedError`, `404` bei fehlender ID):
+   - `GET /api/timeline` (`start_ts`, `end_ts`, `location=None`, `limit=25`) -> `recall_temporal_window`
+   - `POST /api/reason` (`query_text`, `symbols`, `max_hops`, `min_edge_weight`, `max_paths`) -> `multi_hop_reason`
+   - `GET /api/conflicts/detailed` -> `list_open_conflicts_detailed`
+   - `POST /api/conflicts/resolve` (`agent_id`, `conflict_id`, `decision`, `confirmed_triples`) -> `resolve_conflict`
+   - `GET /api/briefing` (`max_chars=2400`, `PlainTextResponse`) -> `build_agent_briefing`
+   - `GET /api/export/markdown` (`Content-Disposition: attachment; filename="synapse_knowledge.md"`, `text/markdown`) -> `export_knowledge_markdown`
+   - `POST /recall`: ergänze optionale Felder `output_format: Literal["auto","markdown","yaml","json","toon"] | None = None` und `include_history: bool = False`
+   - `GET /preset` & `POST /preset`: Abfragen/Umschalten des `MemoryPresetConfig` (`synapse_cls`, `mem0_add_update`, `graphiti_bitemporal`, `letta_sleep`)
+   - `GET /api/hypotheses` & `POST /api/hypotheses/{triple_id}/review` (`agent_id`, `approve`) -> `approve_hypothesis`
+   - `GET /api/formatted-export` (`format=auto|markdown|yaml|json|toon`, `purpose=...`) -> `format_memory_output`
+
+4. **`synapse_cls/mcp/server.py` (MCP-Server für Claude & Hermes):**
+   - Erweitere `SynapseMCPTools` & `create_mcp_server` (kompatibel mit MCP SDK v2 `MCPServer` und v1 `FastMCP`) um die Tools: `query_timeline`, `reason_multi_hop`, `resolve_memory_conflict`, `get_agent_briefing`, `export_knowledge_markdown`, `recall_formatted`, `set_memory_preset`, `review_hypothesis`.
+   - Registriere die proaktive MCP-Resource `@mcp.resource("synapse://context/briefing")`, die `build_agent_briefing(engine)` liefert.
+
+Gib `synapse_cls/core/formatter.py`, den `retrieve_and_reconstruct`-Patch für `engine.py` sowie die vollständigen aktualisierten Dateien `synapse_cls/api/app.py` und `synapse_cls/mcp/server.py` aus.
+```
+
+---
+
+## Anweisung 6: Prompt 6 – Automatisierte Test-Suites (`tests/test_extensions.py` & `tests/test_v4_suite.py`)
+
+```text
+Erstelle jetzt beide vollständigen, deterministischen Test-Suites auf Basis der realen `synapse_cls`-Imports (ohne `semantic_flyhash` oder `tr.obj`):
+
+1. **`tests/test_extensions.py` (Kognitive Extensions, API & MCP):**
+   - *Temporal Reasoning:* 4 Episoden mit verschiedenen Zeitstempeln (`gestern 17:00`, `gestern 20:00`, `heute 08:00`, `heute 11:00`) und Orten (`datacenter_b2`, `datacenter_a1`) anlegen; prüfe exakte Filterung, chronologische Reihenfolge, `sequence_chain` sowie automatische Quarantäne auf `CORRUPTED` bei manipuliertem SQLite-Eintrag.
+   - *Multi-Hop Spreading Activation:* 3-Hop-Kette `Firmware-Update -> Druckabfall -> Notabschaltung -> Ticket_4711` inkl. Zyklus zurück auf `Firmware-Update` und niedrig vertrauenswürdigem Seitenast (`UNVERIFIED_CHAT`); verifiziere Zyklus-Abbruch und korrektes minimales `TrustBucket`.
+   - *Conflict Resolver (alle 3 Entscheidungen):* `"keep_existing_quarantine_new"`, `"accept_new_reconsolidate"` (inkl. `GovernanceDeniedError` für `chatgpt`, Erfolg für `system_admin`, Hash-Update und `gesichert`-Recall), und `"keep_both_separate"`.
+   - *Briefing, Obsidian-Export & Adapter:* Zeichenlimit `<= 500`, `[[Wikilink]]`, `TestClient` für alle neuen FastAPI-Routen (`pytest.importorskip("fastapi")` / `httpx`) und `SynapseMCPTools` + Resource `synapse://context/briefing` (`pytest.importorskip("mcp")`).
+
+2. **`tests/test_v4_suite.py` (Extraktor, Schlaf-Pipeline, Presets, Paraphrasen & Formatter):**
+   - `test_extractor_fixes_all_regex_edge_cases`: Port-Wechsel „statt“ (`8443 statt 9443`), Linux-Pfad Case-Erhalt (`/etc/Auth/Config.yaml`), Negation (`no_longer_uses`), IP-Maskierung (`10.0.0.5` kein `version:10.0.0`), `AUTH-123`, `DB_HOST`, `12:30` (kein `has_value`), kein `tcp/ip`/`und/oder` als Pfad, Umlaute (`Prüfdienst`) & Idempotenz.
+   - `test_contradictions_functional_vs_multivalued_and_trust_governance`: `uses_port` (funktional) vs. `uses_tech` (mehrwertig), `UNTRUSTED_READER`-Schutz beim `remember` in `SynapseEngine`.
+   - `test_sleep_pipeline_prompt_injection_optimistic_locking_and_rollback`: `MockInjectionSleepLLM` (`ungrounded` + Prädikat-Whitelist), Optimistic Locking bei live erhöhter `episodic_traces.version`, `SAVEPOINT`-Rollback inkl. RAM-Index-Unversehrtheit bei `error_delta > 0.04`, REM-Hypothesen-Schwelle (`< 3` abgelehnt, `>= 3` erst nach `approve_hypothesis` aktiv).
+   - `test_paraphrase_stress_aliases_ttl_and_adaptive_formatting`: Paraphrasen inkl. `DOMAIN_ALIASES` (`"DB"` vs `"Postgres Datenbank"`) mit `SDREncoder` + `sdr_jaccard_overlap`, TTL-Ablauf (`ttl_seconds=10` nach `+15s` nicht mehr im Standard-Recall), Token-Einsparung von `markdown` & `yaml` vs. `json`, `mode="auto"` für `uniform_table` und `recency_weight`.
+   - `test_presets_mem0_vs_graphiti_end_to_end`: Direktvergleich `mem0_add_update` vs. `graphiti_bitemporal` beim Port-Wechsel `8080 -> 9443` über `SynapseEngine`.
+
+Gib beide vollständigen Dateien `tests/test_extensions.py` und `tests/test_v4_suite.py` aus.
+```
+
+---
+
+## Anweisung 7: Prompt 7 (Optional) – React/Vite Observatory-Frontend unter `src/`
+
+*(Nur verwenden, wenn du das React/Vite-Frontend direkt mit den neuen Funktionen erweitern möchtest.)*
+
+```text
+Erweitere passend zu unserer aktualisierten FastAPI-API (`synapse_cls/api/app.py`) das Observatory-Frontend um `src/types/synapse.ts` und `src/components/CognitiveObservatoryPanel.tsx` (React 18/19 + TypeScript + Tailwind CSS, ohne Drittanbieter-Graph-Bibliotheken):
+
+Implementiere ein kompaktes Tab-Layout mit 5 Bereichen plus Header-Steuerung:
+1. **Header (Briefing, Preset & Export):**
+   - Preset-Umschalter (`GET /preset` / `POST /preset`: `synapse_cls`, `mem0_add_update`, `graphiti_bitemporal`, `letta_sleep`).
+   - Buttons für Live-Briefing (`GET /api/briefing`), Token-formatierten Export (`GET /api/formatted-export?format=auto|markdown|yaml|json|toon`) und Obsidian-Markdown-Download (`GET /api/export/markdown`).
+2. **Timeline-Tab (`GET /api/timeline`):** Zeitfenster-Picker (Start/Ende + optional `location`) mit chronologischen Ereigniskarten, Trust-Badge und Sequenzketten-Indikator.
+3. **Graph Reasoning Tab (`POST /api/reason`):** Eingabe für Anfrage/Symbole und `max_hops` (1–5), Darstellung der Kausalketten (`A --[relation]--> B`), `path_score` und `min_trust_bucket`-Warnbadge bei `UNVERIFIED_CHAT`.
+4. **Conflict Resolver Tab (`GET /api/conflicts/detailed` & `POST /api/conflicts/resolve`):** Gegenüberstellung von *Bestehender Spur* vs. *Challenger* (inkl. Trust-Badge und Tripel-Diff) mit den 3 Aktionsbuttons (*Bestehende behalten*, *Neu rekonsolidieren*, *Beide getrennt behalten*).
+5. **Sleep Hypotheses Tab (`GET /api/hypotheses` & `POST /api/hypotheses/{triple_id}/review`):** Warteschlange für Phase-3-Hypothesen aus dem Schlaf-Agenten inkl. Stütz-Belegen und *Freigeben* / *Ablehnen*-Buttons.
+
+Gib `src/types/synapse.ts` und `src/components/CognitiveObservatoryPanel.tsx` vollständig mit sauberen Loading- und Error-States aus.
+```
+
+---
+
+## Anweisung 8: Prompt 8 – Abschluss-Review, Migrations- & Konsistenz-Audit
+
+```text
+Prüfe jetzt sämtlichen in den vorherigen Schritten erzeugten Code (`temporal_models.py`, `models.py`, `config.py`, `storage.py`, `sdr.py`, `semantic.py`, `fast_extractor.py`, `sleep_pipeline.py`, `extensions.py`, `formatter.py`, `engine.py`, `api/app.py`, `mcp/server.py`, `tests/test_extensions.py`, `tests/test_v4_suite.py`) gegen diese finale Checkliste und behebe jeden Mangel sofort:
+
+1. Gibt es noch irgendeinen veralteten v2.1-/Entwurfs-Import oder ein nicht existierendes Attribut (`SymbolCodebook`, `VerificationStatus`, `update_plasticity`, `hms.traces`, `tr.obj`, `semantic_flyhash`, `synapse_server.py`)?
+2. Migriert `SQLiteWALManager.initialize()` eine bestehende `synapse.db` (ohne `temporal_triples` und ohne `episodic_traces.version` / `expires_at_iso` / `soft_deleted_at_iso` / `role_preset`) idempotent per `PRAGMA table_info` + `ALTER TABLE`?
+3. Entfernt `unlearn_tag` alle abgeleiteten Einträge in `temporal_triples` sauber per `ON DELETE CASCADE` bzw. expliziter Bereinigung?
+4. Erkennt `recall_temporal_window` korrumpierte Zeilen via `compute_episode_content_hash`, ohne den Read-Lock zu lange zu halten, und sperrt sie sauber über `_quarantine_corrupted_episodes`?
+5. Werden alle SQLite-`CHECK`-Constraints (`resolution_state IN ('OPEN','RECONSOLIDATED','REJECTED')`, `episodic_traces.status IN ('ACTIVE','QUARANTINED','CORRUPTED')`, `temporal_triples.status IN ('active','superseded','hypothesis','quarantined')`) an jeder Stelle eingehalten?
+6. Funktioniert `create_mcp_server` sowohl unter `mcp >= 2.0` (`MCPServer`) als auch `mcp < 2.0` (`FastMCP`) inklusive `@mcp.resource("synapse://context/briefing")`?
+7. Bleiben alle bisherigen Tests (`tests/test_config_and_models.py` bis `tests/test_api_and_mcp.py`) zu 100 % abwärtskompatibel (Standardwerte in `encode_episode` und `recall`)?
+
+Liste alle behobenen Punkte als präzise Patches, gib die finale Dateiliste aller geänderten/neuen Dateien aus und nenne den exakten `pytest -v`-Befehl zur Gesamtverifikation.
+```

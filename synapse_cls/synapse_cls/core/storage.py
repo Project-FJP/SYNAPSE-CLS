@@ -32,12 +32,42 @@ DDL_STATEMENTS: tuple[str, ...] = (
         tags_json            TEXT NOT NULL DEFAULT '[]',
         content_hash         TEXT NOT NULL CHECK(length(content_hash) = 64),
         created_at           INTEGER NOT NULL,
-        updated_at           INTEGER NOT NULL
+        updated_at           INTEGER NOT NULL,
+        version              INTEGER NOT NULL DEFAULT 1,
+        expires_at_iso       TEXT,
+        soft_deleted_at_iso  TEXT,
+        role_preset          TEXT DEFAULT 'worker'
     );
     """,
     "CREATE INDEX IF NOT EXISTS idx_ep_status ON episodic_traces(status, consolidation_stage);",
     "CREATE INDEX IF NOT EXISTS idx_ep_created ON episodic_traces(created_at DESC);",
     "CREATE INDEX IF NOT EXISTS idx_ep_agent ON episodic_traces(agent_id, status);",
+    """
+    CREATE TABLE IF NOT EXISTS temporal_triples (
+        triple_id            TEXT PRIMARY KEY,
+        subject              TEXT NOT NULL,
+        predicate            TEXT NOT NULL,
+        object               TEXT NOT NULL,
+        tags_json            TEXT NOT NULL DEFAULT '[]',
+        functional           INTEGER NOT NULL DEFAULT 0 CHECK(functional IN (0, 1)),
+        negated              INTEGER NOT NULL DEFAULT 0 CHECK(negated IN (0, 1)),
+        created_at_iso       TEXT NOT NULL,
+        last_verified_iso    TEXT NOT NULL,
+        valid_from_iso       TEXT NOT NULL,
+        valid_to_iso         TEXT,
+        expires_at_iso       TEXT,
+        soft_deleted_at_iso  TEXT,
+        trust_tier           REAL NOT NULL DEFAULT 0.75 CHECK(trust_tier >= 0.0 AND trust_tier <= 1.0),
+        provenance           TEXT NOT NULL DEFAULT 'system1:deterministic',
+        source_episode_id    TEXT NOT NULL,
+        superseded_by_id     TEXT,
+        status               TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','superseded','hypothesis','quarantined')),
+        FOREIGN KEY (source_episode_id) REFERENCES episodic_traces(episode_id) ON DELETE CASCADE
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_tt_subject_pred_status ON temporal_triples(subject, predicate, status);",
+    "CREATE INDEX IF NOT EXISTS idx_tt_valid_window ON temporal_triples(valid_from_iso, valid_to_iso);",
+    "CREATE INDEX IF NOT EXISTS idx_tt_source_ep ON temporal_triples(source_episode_id);",
     """
     CREATE TABLE IF NOT EXISTS hippocampal_indices (
         episode_id           TEXT PRIMARY KEY,
@@ -198,6 +228,13 @@ DEFAULT_AGENT_POLICIES: tuple[tuple[str, str, int, int, int, int, int], ...] = (
     ("dashboard_ui", TrustBucket.SYSTEM_UI.value, 0, 0, 0, 0, 600),
 )
 
+_EPISODIC_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("version", "INTEGER NOT NULL DEFAULT 1"),
+    ("expires_at_iso", "TEXT"),
+    ("soft_deleted_at_iso", "TEXT"),
+    ("role_preset", "TEXT DEFAULT 'worker'"),
+)
+
 
 class WriteTransactionContext:
     """Kapselt eine laufende SQLite-Schreibtransaktion samt Write-Through-RAM-Callbacks und CA3-Overlay."""
@@ -261,6 +298,16 @@ class SQLiteWALManager:
             maxsize=self.config.reader_pool_size
         )
 
+    @staticmethod
+    def _migrate_schema(conn: sqlite3.Connection) -> None:
+        existing_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(episodic_traces)").fetchall()
+        }
+        for col_name, col_def in _EPISODIC_MIGRATION_COLUMNS:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE episodic_traces ADD COLUMN {col_name} {col_def}")
+
     def initialize(self) -> None:
         with self._write_lock:
             if self._closed:
@@ -274,6 +321,7 @@ class SQLiteWALManager:
             try:
                 for stmt in DDL_STATEMENTS:
                     conn.execute(stmt)
+                self._migrate_schema(conn)
                 now = int(time.time())
                 conn.executemany(
                     """

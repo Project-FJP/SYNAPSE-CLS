@@ -203,6 +203,10 @@ class NeocorticalSemanticMemory:
                 if e.source_node_id == node_id or e.target_node_id == node_id
             ]
 
+    def get_outgoing_edges(self, node_id: str) -> list[SemanticEdgeRecord]:
+        with self._lock:
+            return [e for e in self._edges.values() if e.source_node_id == node_id]
+
     def compute_prediction_error(
         self,
         input_bits: tuple[int, ...],

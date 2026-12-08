@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from typing import Any, Literal
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from synapse_cls.core.temporal_models import MemoryPresetConfig
 
 
 class SynapseConfig(BaseModel):
@@ -67,6 +71,12 @@ class SynapseConfig(BaseModel):
     wal_autocheckpoint: int = Field(default=1000, ge=1)
     reader_pool_size: int = Field(default=4, ge=1, le=64)
 
+    # --- v4.0 Bi-Temporale & Adaptive Preset-Parameter ---
+    preset: MemoryPresetConfig = Field(default_factory=MemoryPresetConfig)
+    soft_delete_grace_hours: float = Field(default=24.0, ge=0.0)
+    recency_half_life_hours: float = Field(default=168.0, gt=0.0)
+    default_output_format: Literal["auto", "markdown", "yaml", "json", "toon"] = Field(default="auto")
+
     @model_validator(mode="after")
     def _validate_layout(self) -> SynapseConfig:
         if self.total_bits % 8 != 0:
@@ -84,6 +94,32 @@ class SynapseConfig(BaseModel):
         if self.gap_ratio_secured_max >= self.gap_ratio_probable_max:
             raise ValueError("gap_ratio_secured_max muss kleiner als gap_ratio_probable_max sein.")
         return self
+
+    @classmethod
+    def from_preset(cls, preset_name: str, **overrides: Any) -> SynapseConfig:
+        preset_overrides: dict[str, Any] = {}
+        config_overrides: dict[str, Any] = {}
+        preset_fields = set(MemoryPresetConfig.model_fields.keys())
+        for k, v in overrides.items():
+            if k in preset_fields:
+                preset_overrides[k] = v
+            else:
+                config_overrides[k] = v
+        preset_cfg = MemoryPresetConfig.from_preset(preset_name, **preset_overrides)
+        return cls(
+            preset=preset_cfg,
+            idle_sleep_seconds=config_overrides.pop("idle_sleep_seconds", preset_cfg.sleep_idle_seconds),
+            soft_delete_grace_hours=config_overrides.pop(
+                "soft_delete_grace_hours", preset_cfg.soft_delete_grace_hours
+            ),
+            recency_half_life_hours=config_overrides.pop(
+                "recency_half_life_hours", preset_cfg.recency_half_life_hours
+            ),
+            default_output_format=config_overrides.pop(
+                "default_output_format", preset_cfg.output_format
+            ),
+            **config_overrides,
+        )
 
     @property
     def sdr_byte_length(self) -> int:

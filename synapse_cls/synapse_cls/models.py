@@ -187,6 +187,7 @@ class RecallResult(BaseModel):
     completed_bits: tuple[int, ...] = Field(default_factory=tuple)
     corrupted_ids_detected: tuple[str, ...] = Field(default_factory=tuple)
     latency_ms: float = Field(ge=0.0)
+    formatted_output: dict[str, Any] | None = None
 
 
 class ConsolidationResult(BaseModel):
@@ -201,6 +202,7 @@ class ConsolidationResult(BaseModel):
     policies_merged: int = Field(ge=0)
     trust_downgrades_blocked: int = Field(ge=0)
     corrupted_detected: int = Field(ge=0)
+    sleep_cycle: dict[str, Any] | None = None
 
 
 class ReconsolidateResult(BaseModel):
@@ -248,6 +250,83 @@ class ProceduralPolicySummary(BaseModel):
     stiffness: float
     source_episode_ids: tuple[str, ...]
     updated_at: int
+
+
+class TemporalEventRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    episode_id: str
+    agent_id: str
+    event_timestamp: int
+    created_at: int
+    location: str | None = None
+    session_id: str | None = None
+    trust_bucket: TrustBucket
+    status: EpisodeStatus = EpisodeStatus.ACTIVE
+    summary: str | None = None
+    triples: tuple[SemanticTriple, ...] = Field(default_factory=tuple)
+    temporal_triples: tuple[dict[str, Any], ...] = Field(default_factory=tuple)
+    prev_episode_id: str | None = None
+    next_episode_id: str | None = None
+    sequence_chain: tuple[str, ...] = Field(default_factory=tuple)
+
+
+class ReasoningPathRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    seed_node_id: str
+    node_ids: tuple[str, ...]
+    node_labels: tuple[str, ...]
+    relations: tuple[str, ...]
+    edge_weights: tuple[float, ...]
+    hops: int = Field(ge=0)
+    path_score: float = Field(ge=0.0)
+    min_trust_bucket: TrustBucket
+    chain_text: str
+    end_triples: tuple[SemanticTriple, ...] = Field(default_factory=tuple)
+
+
+class MultiHopReasoningResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    query_text: str | None = None
+    seed_node_ids: tuple[str, ...] = Field(default_factory=tuple)
+    paths: tuple[ReasoningPathRecord, ...] = Field(default_factory=tuple)
+    visited_node_count: int = Field(ge=0)
+    latency_ms: float = Field(ge=0.0)
+
+
+class OpenConflictDetail(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    conflict_id: str
+    conflict_reason: str
+    resolution_state: ConflictResolutionState
+    created_at: int
+    new_episode_id: str
+    new_agent_id: str | None = None
+    new_trust_bucket: TrustBucket
+    new_summary: str | None = None
+    new_location: str | None = None
+    new_triples: tuple[SemanticTriple, ...] = Field(default_factory=tuple)
+    existing_target_id: str
+    existing_target_type: RecordType
+    existing_trust_bucket: TrustBucket | None = None
+    existing_summary: str | None = None
+    existing_location: str | None = None
+    existing_triples: tuple[SemanticTriple, ...] = Field(default_factory=tuple)
+
+
+class ConflictResolutionResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    conflict_id: str
+    decision: str
+    resolution_state: ConflictResolutionState
+    quarantined_episode_id: str | None = None
+    reconsolidated_target_id: str | None = None
+    affected_triple_ids: tuple[str, ...] = Field(default_factory=tuple)
+    audit_log_id: int | None = None
 
 
 def canonical_json(data: Any) -> str:
