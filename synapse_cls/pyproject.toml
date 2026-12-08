@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synapse-cls"
-version = "0.1.0"
-description = "Two-tier cognitive hybrid memory system (RAM compute kernel + SQLite WAL persistence)"
+version = "5.0.0"
+description = "Two-tier cognitive hybrid memory system (RAM compute kernel + SQLite WAL persistence) with v5.0 quantum-inspired algebra & offline semantic SDRs"
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=1.26,<3.0",
@@ -13,9 +13,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=8.0",
-]
 api = [
     "fastapi>=0.110",
     "uvicorn>=0.29",
@@ -24,6 +21,27 @@ api = [
 mcp = [
     "mcp>=1.0",
 ]
+semantic = [
+    "fastembed>=0.3.0",
+]
+llm = [
+    "tiktoken>=0.7.0",
+    "pyyaml>=6.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6.0",
+    "pyinstaller>=6.10.0",
+]
+all = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "httpx>=0.27",
+    "mcp>=1.0",
+    "fastembed>=0.3.0",
+    "tiktoken>=0.7.0",
+    "pyyaml>=6.0",
+]
 
 [tool.setuptools.packages.find]
 include = ["synapse_cls*"]
@@ -31,3 +49,6 @@ include = ["synapse_cls*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "benchmark: Performance and latency benchmark suite",
+]

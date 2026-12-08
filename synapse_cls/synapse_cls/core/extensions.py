@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hmac
 import json
 import sqlite3
 import time
@@ -8,7 +7,8 @@ from collections import deque
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
-from synapse_cls.core.sdr import pack_bits, unpack_bits
+from synapse_cls.core.quantum_math import QuantumWalkGraphReasoner
+from synapse_cls.core.sdr import unpack_bits
 from synapse_cls.core.semantic import SemanticEdgeRecord, SemanticNodeRecord
 from synapse_cls.core.temporal_models import TemporalSemanticTriple
 from synapse_cls.models import (
@@ -19,13 +19,12 @@ from synapse_cls.models import (
     EpisodeStatus,
     MultiHopReasoningResult,
     OpenConflictDetail,
+    QuantumWalkHit,
     ReasoningPathRecord,
     RecordType,
     SemanticTriple,
     TemporalEventRecord,
     TrustBucket,
-    canonical_json,
-    compute_episode_content_hash,
 )
 
 if TYPE_CHECKING:
@@ -136,7 +135,8 @@ def recall_temporal_window(
             ctx_raw = json.loads(row["context_meta_json"])
             tb = TrustBucket(row["trust_bucket"])
             sdr_bytes = bytes(row["sdr_blob"])
-            expected_hash = compute_episode_content_hash(
+            stored_hash = str(row["content_hash"])
+            hash_ok, expected_hash = engine._verify_episode_hash(
                 episode_id=ep_id,
                 sdr_blob=sdr_bytes,
                 canonical_triples=triples_raw,
@@ -144,9 +144,9 @@ def recall_temporal_window(
                 trust_bucket=tb,
                 created_at=int(row["created_at"]),
                 context_meta=ctx_raw,
+                stored_hash=stored_hash,
             )
-            stored_hash = str(row["content_hash"])
-            if not hmac.compare_digest(expected_hash, stored_hash):
+            if not hash_ok:
                 corrupted_to_lock.append(
                     (ep_id, expected_hash, stored_hash, str(row["ca3_seed"]), tb)
                 )
@@ -231,8 +231,10 @@ def multi_hop_reason(
     min_edge_weight: float = 0.25,
     max_seeds: int = 4,
     max_paths: int = 10,
+    use_quantum_walk: bool | None = None,
+    evolution_time: float = 1.5,
 ) -> MultiHopReasoningResult:
-    """Zyklusfreie BFS- / Spreading-Activation-Suche über den neokortikalen Wissensgraphen."""
+    """Zyklusfreie BFS- / Spreading-Activation-Suche + optionaler Continuous-Time Quantum Walk."""
     if not engine._initialized:
         engine.initialize(hydrate=True)
 
@@ -383,12 +385,113 @@ def multi_hop_reason(
                 )
 
     collected_paths.sort(key=lambda p: (-p.path_score, -p.hops, p.chain_text))
+
+    qw_discoveries: tuple[QuantumWalkHit, ...] = ()
+    eff_use_qw = (
+        engine.config.quantum.use_quantum_walk_reasoning
+        if use_quantum_walk is None
+        else bool(use_quantum_walk)
+    )
+    if eff_use_qw and seed_nodes:
+        max_sub = max(1, min(64, int(engine.config.quantum.quantum_walk_max_subgraph)))
+        with engine.storage.read_connection() as rconn:
+            bad_ep_ids = {
+                str(r["episode_id"])
+                for r in rconn.execute(
+                    "SELECT episode_id FROM episodic_traces WHERE status IN ('QUARANTINED', 'CORRUPTED')"
+                ).fetchall()
+            }
+
+        def _is_node_blocked(node: SemanticNodeRecord) -> bool:
+            if not bad_ep_ids or not node.support_episode_ids:
+                return False
+            return all(eid in bad_ep_ids for eid in node.support_episode_ids)
+
+        def _is_edge_blocked(edge: SemanticEdgeRecord) -> bool:
+            if edge.weight < min_edge_weight:
+                return True
+            if bad_ep_ids and edge.support_episode_ids:
+                return all(eid in bad_ep_ids for eid in edge.support_episode_ids)
+            return False
+
+        sub_nodes: list[str] = []
+        sub_seen: set[str] = set()
+        bfs_q: deque[tuple[str, int]] = deque()
+        for seed in seed_nodes:
+            if _is_node_blocked(seed) or seed.node_id in sub_seen:
+                continue
+            sub_seen.add(seed.node_id)
+            sub_nodes.append(seed.node_id)
+            bfs_q.append((seed.node_id, 0))
+            if len(sub_nodes) >= max_sub:
+                break
+
+        while bfs_q and len(sub_nodes) < max_sub:
+            curr_nid, depth = bfs_q.popleft()
+            if depth >= 2:
+                continue
+            for edge in engine.semantic_memory.get_edges_for_node(curr_nid):
+                if _is_edge_blocked(edge):
+                    continue
+                other_id = (
+                    edge.target_node_id
+                    if edge.source_node_id == curr_nid
+                    else edge.source_node_id
+                )
+                if other_id in sub_seen:
+                    continue
+                other_node = engine.semantic_memory.get_node(other_id)
+                if other_node is None or _is_node_blocked(other_node):
+                    continue
+                sub_seen.add(other_id)
+                sub_nodes.append(other_id)
+                bfs_q.append((other_id, depth + 1))
+                if len(sub_nodes) >= max_sub:
+                    break
+
+        sub_edges: list[tuple[str, str, float]] = []
+        seen_edge_ids: set[str] = set()
+        for nid in sub_nodes:
+            for edge in engine.semantic_memory.get_edges_for_node(nid):
+                if edge.edge_id in seen_edge_ids or _is_edge_blocked(edge):
+                    continue
+                if edge.source_node_id in sub_seen and edge.target_node_id in sub_seen:
+                    seen_edge_ids.add(edge.edge_id)
+                    sub_edges.append(
+                        (edge.source_node_id, edge.target_node_id, max(0.01, float(edge.weight)))
+                    )
+
+        seed_id_set = {s.node_id for s in seed_nodes if s.node_id in sub_seen}
+        if sub_nodes and seed_id_set:
+            qw_res = QuantumWalkGraphReasoner(gamma=1.0).propagate(
+                nodes=sub_nodes,
+                edges=sub_edges,
+                seed_nodes=[s.node_id for s in seed_nodes if s.node_id in sub_seen],
+                evolution_time=float(evolution_time),
+                top_k=max(1, int(max_paths)),
+                exclude_seeds=True,
+                blocked_nodes={n for n in sub_nodes if (nd := engine.semantic_memory.get_node(n)) is not None and _is_node_blocked(nd)},
+            )
+            hits: list[QuantumWalkHit] = []
+            for nid, prob in qw_res.top_nodes:
+                nd = engine.semantic_memory.get_node(nid)
+                hits.append(
+                    QuantumWalkHit(
+                        node_id=nid,
+                        label=nd.label if nd is not None else nid,
+                        probability=round(float(prob), 6),
+                        is_seed=nid in seed_id_set,
+                    )
+                )
+            qw_discoveries = tuple(hits)
+
     return MultiHopReasoningResult(
         query_text=query_text,
         seed_node_ids=tuple(n.node_id for n in seed_nodes),
         paths=tuple(collected_paths[: max(1, int(max_paths))]),
         visited_node_count=len(visited_nodes),
         latency_ms=(time.perf_counter() - t0) * 1000.0,
+        quantum_walk_discoveries=qw_discoveries,
     )
 
 
@@ -531,7 +634,7 @@ def resolve_conflict(
         new_ep_row = rconn.execute(
             """
             SELECT e.trust_bucket, e.raw_summary_ref, e.context_meta_json, e.canonical_triples,
-                   COALESCE(h.ca3_attractor_seed, '[]') AS ca3_seed
+                   e.sdr_blob, COALESCE(h.ca3_attractor_seed, '[]') AS ca3_seed
             FROM episodic_traces e
             LEFT JOIN hippocampal_indices h ON h.episode_id = e.episode_id
             WHERE e.episode_id = ?
@@ -594,6 +697,14 @@ def resolve_conflict(
             )
             tx.after_commit(lambda eid=new_ep_id: engine.index.remove(RecordType.EPISODIC, eid))
             tx.after_commit(lambda eid=new_ep_id: engine.working_memory.evict(eid))
+            if (
+                engine.config.quantum.use_sdr_margin_guard
+                and engine.margin_guard is not None
+                and new_ep_row is not None
+            ):
+                neg_bits = unpack_bits(bytes(new_ep_row["sdr_blob"]), engine.config.total_bits)
+                guard_ref = engine.margin_guard
+                tx.after_commit(lambda g=guard_ref, b=neg_bits: g.update(b, -1))
 
         return ConflictResolutionResult(
             conflict_id=conflict_id,

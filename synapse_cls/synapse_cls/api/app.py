@@ -121,6 +121,26 @@ class MultiHopReasonRequest(BaseModel):
     max_hops: int = Field(default=3, ge=1, le=5)
     min_edge_weight: float = Field(default=0.25, ge=0.0, le=1.0)
     max_paths: int = Field(default=10, ge=1, le=50)
+    use_quantum_walk: bool | None = None
+    evolution_time: float = Field(default=1.5, gt=0.0, le=50.0)
+
+
+class QuantumConfigUpdateRequest(BaseModel):
+    agent_id: str = "system_admin"
+    semantic_backend: Literal["auto", "onnx", "ngram"] | None = None
+    semantic_model_name: str | None = None
+    semantic_local_files_only: bool | None = None
+    use_low_rank_projection: bool | None = None
+    low_rank_bond_dim: int | None = Field(default=None, ge=4, le=128)
+    use_phasor_binding: bool | None = None
+    phasor_dim: int | None = Field(default=None, ge=64, le=4096)
+    use_qubo_replay: bool | None = None
+    qubo_redundancy_weight: float | None = Field(default=None, ge=0.0, le=2.0)
+    use_quantum_walk_reasoning: bool | None = None
+    quantum_walk_max_subgraph: int | None = Field(default=None, ge=8, le=128)
+    use_sdr_margin_guard: bool | None = None
+    margin_guard_threshold: float | None = None
+    hash_algorithm: Literal["sha256", "sha3_256", "blake2b"] | None = None
 
 
 class ConflictResolveRequest(BaseModel):
@@ -150,8 +170,31 @@ class HypothesisReviewRequest(BaseModel):
     approve: bool = True
 
 
+def _build_quantum_status_payload(engine: SynapseEngine) -> dict[str, Any]:
+    sem_enc = engine.encoder.semantic_encoder
+    return {
+        "semantic_backend": sem_enc.backend_name,
+        "low_rank_enabled": sem_enc.low_rank_enabled,
+        "low_rank_compression_ratio": round(sem_enc.compression_ratio, 4),
+        "embedding_cache_size": sem_enc.cache_size,
+        "phasor_active": engine.phasor_space is not None,
+        "phasor_dim": (
+            engine.phasor_space.dim
+            if engine.phasor_space is not None
+            else engine.config.quantum.phasor_dim
+        ),
+        "margin_guard": {
+            "enabled": engine.margin_guard is not None,
+            "ready": engine.margin_guard.is_ready if engine.margin_guard is not None else False,
+            "pos_updates": engine.margin_guard.pos_updates if engine.margin_guard is not None else 0,
+            "neg_updates": engine.margin_guard.neg_updates if engine.margin_guard is not None else 0,
+        },
+        "config": engine.config.quantum.model_dump(mode="json"),
+    }
+
+
 def create_app(engine: SynapseEngine) -> FastAPI:
-    app = FastAPI(title="SYNAPSE-CLS API", version="4.0.0")
+    app = FastAPI(title="SYNAPSE-CLS API", version="5.0.0")
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -323,7 +366,37 @@ def create_app(engine: SynapseEngine) -> FastAPI:
             max_hops=req.max_hops,
             min_edge_weight=req.min_edge_weight,
             max_paths=req.max_paths,
+            use_quantum_walk=req.use_quantum_walk,
+            evolution_time=req.evolution_time,
         )
+
+    @app.get("/api/quantum/status")
+    def get_quantum_status() -> dict[str, Any]:
+        return _build_quantum_status_payload(engine)
+
+    @app.post("/api/quantum/config")
+    def update_quantum_config(req: QuantumConfigUpdateRequest) -> dict[str, Any]:
+        policy = engine.get_agent_policy(req.agent_id)
+        if (
+            policy is None
+            or policy.is_quarantined
+            or policy.max_trust_bucket.rank < TrustBucket.SYSTEM_UI.rank
+        ):
+            engine._log_governance_denial(
+                req.agent_id,
+                "QUANTUM_CONFIG_UPDATE",
+                "INSUFFICIENT_PRIVILEGES",
+            )
+            raise HTTPException(
+                status_code=403,
+                detail=f"{req.agent_id!r} besitzt keine Berechtigung zur Änderung der Quantum-Konfiguration.",
+            )
+        updates = req.model_dump(exclude={"agent_id"}, exclude_none=True)
+        try:
+            engine.set_quantum_config(updates)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _build_quantum_status_payload(engine)
 
     @app.get("/api/conflicts/detailed", response_model=list[OpenConflictDetail])
     def conflicts_detailed(

@@ -7,6 +7,24 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from synapse_cls.core.temporal_models import MemoryPresetConfig
 
 
+class QuantumMathConfig(BaseModel):
+    """Konfiguration für optionale quanten-inspirierte & hybride Semantik-Module (v5.0)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    use_phasor_binding: bool = False
+    use_qubo_replay: bool = False
+    use_quantum_walk: bool = False
+    use_sdr_margin_guard: bool = False
+    phasor_dim: int = Field(default=512, ge=8, le=8192)
+    semantic_backend: Literal["auto", "ngram", "onnx"] = "auto"
+    semantic_model_name: str = "BAAI/bge-small-en-v1.5"
+    semantic_local_files_only: bool = True
+    use_low_rank_projection: bool = False
+    margin_guard_threshold: float = -0.75
+    hash_algorithm: Literal["sha256", "sha3_256", "blake2b"] = "sha256"
+
+
 class SynapseConfig(BaseModel):
     """Zentrale, unveränderliche Konfiguration für SYNAPSE-CLS."""
 
@@ -76,6 +94,9 @@ class SynapseConfig(BaseModel):
     soft_delete_grace_hours: float = Field(default=24.0, ge=0.0)
     recency_half_life_hours: float = Field(default=168.0, gt=0.0)
     default_output_format: Literal["auto", "markdown", "yaml", "json", "toon"] = Field(default="auto")
+
+    # --- v5.0 Quanten-Mathe, Semantik-Upgrade & PQC-Vorbereitung ---
+    quantum: QuantumMathConfig = Field(default_factory=QuantumMathConfig)
 
     @model_validator(mode="after")
     def _validate_layout(self) -> SynapseConfig:

@@ -14,13 +14,25 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from synapse_cls.config import SynapseConfig
+import numpy as np
+
+from synapse_cls.config import QuantumMathConfig, SynapseConfig
 from synapse_cls.core.fast_extractor import DeterministicExtractor, expand_aliases
 from synapse_cls.core.formatter import format_memory_output
 from synapse_cls.core.hippocampus import HippocampalMemorySystem
 from synapse_cls.core.index import InvertedSDRIndex
 from synapse_cls.core.procedural import BasalGangliaProceduralMemory
-from synapse_cls.core.sdr import FeatureVectorizer, SDREncoder, pack_bits, unpack_bits
+from synapse_cls.core.quantum_math import (
+    OnlineSDRMarginGuard,
+    UnitaryPhasorSpace,
+    qubo_select_diverse_replay_batch,
+)
+from synapse_cls.core.sdr import (
+    FeatureVectorizer,
+    SDREncoder,
+    pack_bits,
+    unpack_bits,
+)
 from synapse_cls.core.semantic import (
     NeocorticalSemanticMemory,
     SemanticEdgeRecord,
@@ -166,6 +178,131 @@ class SynapseEngine:
         self.last_activity_ts: float = self._time_fn()
         self._sleep_scheduler: BackgroundSleepScheduler | None = None
         self.last_sleep_cycle_result: SleepCycleResult | None = None
+        self.phasor_space: UnitaryPhasorSpace | None = None
+        self.margin_guard: OnlineSDRMarginGuard | None = None
+        self.sync_quantum_components()
+
+    def _hydrate_margin_guard_from_db(self, conn: sqlite3.Connection) -> None:
+        if self.margin_guard is None:
+            return
+        row = conn.execute(
+            "SELECT value_json FROM system_kv_state WHERE key = 'online_sdr_margin_guard'"
+        ).fetchone()
+        if row is not None:
+            try:
+                state = json.loads(str(row["value_json"]))
+                if isinstance(state, dict) and int(state.get("dim", 0)) == self.margin_guard.dim:
+                    self.margin_guard.load_state(state)
+            except Exception:
+                pass
+
+    def _persist_margin_guard_locked(self) -> None:
+        if not self._initialized or self.margin_guard is None or self.storage._closed:
+            return
+        state_json = canonical_json(self.margin_guard.get_state())
+        now_int = int(self._time_fn())
+        with self.storage.write_transaction() as tx:
+            tx.conn.execute(
+                """
+                INSERT INTO system_kv_state (key, value_json, updated_at)
+                VALUES ('online_sdr_margin_guard', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (state_json, now_int),
+            )
+
+    def sync_quantum_components(self) -> None:
+        """Initialisiert/aktualisiert PhasorSpace, MarginGuard & Hybrid-Semantik-Encoder aus self.config.quantum."""
+        qcfg = self.config.quantum
+        self.encoder.configure_semantic(self.config)
+
+        if qcfg.use_phasor_binding:
+            if self.phasor_space is None or self.phasor_space.dim != qcfg.phasor_dim:
+                self.phasor_space = UnitaryPhasorSpace(dim=qcfg.phasor_dim, seed=42)
+        else:
+            self.phasor_space = None
+
+        if qcfg.use_sdr_margin_guard:
+            if self.margin_guard is None or self.margin_guard.dim != self.config.total_bits:
+                self.margin_guard = OnlineSDRMarginGuard(dim=self.config.total_bits, c_reg=0.5)
+            if self._initialized and (self.margin_guard.pos_updates == 0 and self.margin_guard.neg_updates == 0):
+                with self.storage.read_connection(consistent_snapshot=False) as rconn:
+                    self._hydrate_margin_guard_from_db(rconn)
+        else:
+            self.margin_guard = None
+
+    def set_quantum_config(self, updates: Mapping[str, Any] | QuantumMathConfig) -> QuantumMathConfig:
+        """Validiert und übernimmt v5.0 Quantum-/Mathematik-Konfiguration atomar zur Laufzeit."""
+        if isinstance(updates, QuantumMathConfig):
+            new_qcfg = updates
+        else:
+            merged = self.config.quantum.model_dump()
+            for key, val in updates.items():
+                if val is not None:
+                    merged[key] = val
+            new_qcfg = QuantumMathConfig.model_validate(merged)
+
+        new_config = self.config.model_copy(update={"quantum": new_qcfg})
+        self.config = new_config
+        self.storage.config = new_config
+        self.encoder.config = new_config
+        self.index.config = new_config
+        self.working_memory.config = new_config
+        self.hippocampus.config = new_config
+        self.semantic_memory.config = new_config
+        self.procedural_memory.config = new_config
+        self.sync_quantum_components()
+        return new_qcfg
+
+    def _compute_phasor_blob(self, triples: Sequence[SemanticTriple]) -> bytes | None:
+        if not self.config.quantum.use_phasor_binding or self.phasor_space is None or not triples:
+            return None
+        primary = triples[0]
+        phasor = self.phasor_space.encode_triple(primary.subject, primary.predicate, primary.object)
+        angles = self.phasor_space.to_phase_angles(phasor).astype(np.float32, copy=False)
+        return angles.tobytes()
+
+    def _verify_episode_hash(
+        self,
+        *,
+        episode_id: str,
+        sdr_blob: bytes,
+        canonical_triples: Any,
+        agent_id: str,
+        trust_bucket: TrustBucket,
+        created_at: int,
+        context_meta: Any,
+        stored_hash: str,
+    ) -> tuple[bool, str]:
+        algo = self.config.quantum.hash_algorithm
+        expected = compute_episode_content_hash(
+            episode_id=episode_id,
+            sdr_blob=sdr_blob,
+            canonical_triples=canonical_triples,
+            agent_id=agent_id,
+            trust_bucket=trust_bucket,
+            created_at=created_at,
+            context_meta=context_meta,
+            algorithm=algo,
+        )
+        if hmac.compare_digest(expected, stored_hash):
+            return True, expected
+        if algo != "sha256":
+            legacy_expected = compute_episode_content_hash(
+                episode_id=episode_id,
+                sdr_blob=sdr_blob,
+                canonical_triples=canonical_triples,
+                agent_id=agent_id,
+                trust_bucket=trust_bucket,
+                created_at=created_at,
+                context_meta=context_meta,
+                algorithm="sha256",
+            )
+            if hmac.compare_digest(legacy_expected, stored_hash):
+                return True, legacy_expected
+        return False, expected
 
     def _now_iso(self, ts: float | None = None) -> str:
         eff_ts = self._time_fn() if ts is None else ts
@@ -210,6 +347,8 @@ class SynapseEngine:
             sem_count = self.semantic_memory.hydrate_from_db(rconn, index=self.index)
             ca3_count = self.hippocampus.hydrate_from_db(rconn)
             proc_count = self.procedural_memory.hydrate_from_db(rconn)
+            if self.margin_guard is not None:
+                self._hydrate_margin_guard_from_db(rconn)
 
         return {
             "episodic_indexed": len(ep_entries),
@@ -232,6 +371,11 @@ class SynapseEngine:
 
     def close(self) -> None:
         self.stop_sleep_scheduler()
+        if self._initialized and self.margin_guard is not None and not self.storage._closed:
+            try:
+                self._persist_margin_guard_locked()
+            except Exception:
+                pass
         self.storage.close()
 
     def set_memory_preset(self, preset_name: str, **overrides: Any) -> MemoryPresetConfig:
@@ -255,6 +399,7 @@ class SynapseEngine:
         self.hippocampus.config = new_config
         self.semantic_memory.config = new_config
         self.procedural_memory.config = new_config
+        self.sync_quantum_components()
         return new_preset
 
     @staticmethod
@@ -531,14 +676,14 @@ class SynapseEngine:
 
         ep_ids = [c.record_id for c in candidates if c.record_type is RecordType.EPISODIC]
         sem_ids = [c.record_id for c in candidates if c.record_type is RecordType.SEMANTIC]
-        target_records: list[tuple[str, TrustBucket, list[SemanticTriple]]] = []
+        target_records: list[tuple[str, TrustBucket, list[SemanticTriple], bytes | None]] = []
 
         if ep_ids:
             placeholders = ",".join("?" for _ in ep_ids)
             with self.storage.read_connection() as rconn:
                 rows = rconn.execute(
                     f"""
-                    SELECT episode_id, trust_bucket, canonical_triples
+                    SELECT episode_id, trust_bucket, canonical_triples, phasor_angles_blob
                     FROM episodic_traces
                     WHERE status = 'ACTIVE' AND episode_id IN ({placeholders})
                     """,
@@ -552,41 +697,95 @@ class SynapseEngine:
                         SemanticTriple.model_validate(item)
                         for item in json.loads(row["canonical_triples"])
                     ]
-                    target_records.append((str(row["episode_id"]), tb, t_list))
+                    raw_blob = row["phasor_angles_blob"]
+                    target_records.append(
+                        (
+                            str(row["episode_id"]),
+                            tb,
+                            t_list,
+                            bytes(raw_blob) if raw_blob is not None else None,
+                        )
+                    )
 
         for nid in sem_ids:
             node = self.semantic_memory.get_node(nid)
             if node is not None and node.trust_bucket.rank >= TrustBucket.VERIFIED_AGENT.rank:
-                target_records.append((node.node_id, node.trust_bucket, list(node.canonical_triples)))
+                target_records.append((node.node_id, node.trust_bucket, list(node.canonical_triples), None))
 
         new_sp_map: dict[tuple[str, str], str] = {
             (self._normalize_str(t.subject), self._normalize_str(t.predicate)): self._normalize_str(t.object)
             for t in new_triples
         }
+        use_phasor = self.config.quantum.use_phasor_binding and self.phasor_space is not None
 
         conflicts: list[ConflictLink] = []
         flagged_targets: set[str] = set()
-        for target_id, _tb, existing_triples in target_records:
+        for target_id, _tb, existing_triples, ex_phasor_blob in target_records:
             if target_id == episode_id or target_id in flagged_targets:
                 continue
             for ex in existing_triples:
                 sp = (self._normalize_str(ex.subject), self._normalize_str(ex.predicate))
-                if sp not in new_sp_map:
-                    continue
-                new_obj = new_sp_map[sp]
-                if new_obj != self._normalize_str(ex.object):
-                    flagged_targets.add(target_id)
-                    conflicts.append(
-                        ConflictLink(
-                            conflict_id=f"cfl_{uuid.uuid4().hex[:16]}",
-                            new_episode_id=episode_id,
-                            existing_target_id=target_id,
-                            conflict_reason=f"SYMBOL_CONTRADICTION: {ex.subject}.{ex.predicate}={ex.object} vs {new_obj}",
-                            resolution_state=ConflictResolutionState.OPEN,
-                            created_at=created_at,
+                if sp in new_sp_map:
+                    new_obj = new_sp_map[sp]
+                    if new_obj != self._normalize_str(ex.object):
+                        flagged_targets.add(target_id)
+                        conflicts.append(
+                            ConflictLink(
+                                conflict_id=f"cfl_{uuid.uuid4().hex[:16]}",
+                                new_episode_id=episode_id,
+                                existing_target_id=target_id,
+                                conflict_reason=f"SYMBOL_CONTRADICTION: {ex.subject}.{ex.predicate}={ex.object} vs {new_obj}",
+                                resolution_state=ConflictResolutionState.OPEN,
+                                created_at=created_at,
+                            )
                         )
-                    )
-                    break
+                        break
+
+                if use_phasor and self.phasor_space is not None:
+                    ex_s_norm = self._normalize_str(ex.subject)
+                    ex_p_norm = self._normalize_str(ex.predicate)
+                    ex_o_norm = self._normalize_str(ex.object)
+                    for nt in new_triples:
+                        nt_s = self._normalize_str(nt.subject)
+                        nt_p = self._normalize_str(nt.predicate)
+                        nt_o = self._normalize_str(nt.object)
+                        if (
+                            ex_p_norm == nt_p
+                            and ex_s_norm != ex_o_norm
+                            and nt_s == ex_o_norm
+                            and nt_o == ex_s_norm
+                        ):
+                            new_ph = self.phasor_space.encode_triple(nt.subject, nt.predicate, nt.object)
+                            if ex_phasor_blob is not None and len(ex_phasor_blob) == self.phasor_space.dim * 4:
+                                ex_angles = np.frombuffer(ex_phasor_blob, dtype=np.float32)
+                                ex_ph = self.phasor_space.from_phase_angles(ex_angles)
+                            else:
+                                ex_ph = self.phasor_space.encode_triple(ex.subject, ex.predicate, ex.object)
+                            new_subj_role = self.phasor_space.unbind(
+                                new_ph, self.phasor_space.encode_symbol("role:subject")
+                            )
+                            ex_subj_role = self.phasor_space.unbind(
+                                ex_ph, self.phasor_space.encode_symbol("role:subject")
+                            )
+                            role_fid = self.phasor_space.fidelity_kernel(new_subj_role, ex_subj_role)
+                            if role_fid < 0.35:
+                                flagged_targets.add(target_id)
+                                conflicts.append(
+                                    ConflictLink(
+                                        conflict_id=f"cfl_{uuid.uuid4().hex[:16]}",
+                                        new_episode_id=episode_id,
+                                        existing_target_id=target_id,
+                                        conflict_reason=(
+                                            f"PHASOR_ROLE_INVERSION (fid={role_fid:.3f}): "
+                                            f"{ex.subject} {ex.predicate} {ex.object} vs {nt.subject} {nt.predicate} {nt.object}"
+                                        ),
+                                        resolution_state=ConflictResolutionState.OPEN,
+                                        created_at=created_at,
+                                    )
+                                )
+                                break
+                    if target_id in flagged_targets:
+                        break
         return conflicts
 
     def _persist_temporal_triples(
@@ -870,6 +1069,24 @@ class SynapseEngine:
         if not force_quarantine and salience < self.config.salience_threshold:
             return RememberResult(accepted=False, dropped_by_predictive_coding=True, salience=salience)
 
+        guard_quarantined = False
+        margin_score: float | None = None
+        if (
+            self.config.quantum.use_sdr_margin_guard
+            and self.margin_guard is not None
+            and self.margin_guard.is_ready
+            and not force_quarantine
+        ):
+            margin_score = self.margin_guard.decision_score(sdr.active_bits)
+            if margin_score < self.config.quantum.margin_guard_threshold:
+                guard_quarantined = True
+                force_quarantine = True
+                ep_status = EpisodeStatus.QUARANTINED
+                triple_status = "quarantined"
+                temporal_triples = [
+                    tt.model_copy(update={"status": "quarantined"}) for tt in temporal_triples
+                ]
+
         neighbor_min_ov = max(2, min(self.config.min_candidate_overlap, len(sdr.active_bits) // 3))
         ep_neighbors = self.index.query(
             sdr.active_bits, top_k=10, min_overlap=neighbor_min_ov, record_type=RecordType.EPISODIC
@@ -941,7 +1158,9 @@ class SynapseEngine:
             trust_bucket=eff_trust,
             created_at=now_int,
             context_meta=ctx_json_dict,
+            algorithm=self.config.quantum.hash_algorithm,
         )
+        phasor_angles_blob = self._compute_phasor_blob(derived_triples)
 
         with self.storage.write_transaction() as tx:
             tx.conn.execute(
@@ -950,8 +1169,8 @@ class SynapseEngine:
                     episode_id, agent_id, sdr_blob, active_bits_json, context_meta_json,
                     canonical_triples, raw_summary_ref, trust_bucket, consolidation_stage,
                     is_labilized, status, tags_json, content_hash, created_at, updated_at,
-                    version, expires_at_iso, soft_deleted_at_iso, role_preset
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0, ?, ?, ?, ?, ?, 1, ?, NULL, ?)
+                    version, expires_at_iso, soft_deleted_at_iso, role_preset, phasor_angles_blob
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0, ?, ?, ?, ?, ?, 1, ?, NULL, ?, ?)
                 """,
                 (
                     ep_id,
@@ -969,6 +1188,7 @@ class SynapseEngine:
                     now_int,
                     expires_at_iso,
                     role_name,
+                    phasor_angles_blob,
                 ),
             )
             tx.conn.execute(
@@ -1026,19 +1246,24 @@ class SynapseEngine:
                     ),
                 )
 
+            audit_details: dict[str, Any] = {
+                "salience": round(salience, 4),
+                "dg_separated": dg_separated,
+                "trust_bucket": eff_trust.value,
+                "status": ep_status.value,
+                "role_preset": role_name,
+                "conflicts": [c.conflict_id for c in conflicts],
+            }
+            if guard_quarantined:
+                audit_details["margin_guard_quarantined"] = True
+                audit_details["margin_score"] = round(float(margin_score or 0.0), 4)
+
             self.storage.append_audit_log(
                 tx.conn,
                 agent_id=agent_id,
                 operation=AuditOperation.REMEMBER,
                 target_id=ep_id,
-                details={
-                    "salience": round(salience, 4),
-                    "dg_separated": dg_separated,
-                    "trust_bucket": eff_trust.value,
-                    "status": ep_status.value,
-                    "role_preset": role_name,
-                    "conflicts": [c.conflict_id for c in conflicts],
-                },
+                details=audit_details,
                 timestamp=now_int,
             )
 
@@ -1055,6 +1280,14 @@ class SynapseEngine:
                         base_activation=max(0.5, salience),
                     )
                 )
+                if (
+                    self.config.quantum.use_sdr_margin_guard
+                    and self.margin_guard is not None
+                    and eff_trust is TrustBucket.TRUSTED_INTERNAL
+                ):
+                    guard_ref = self.margin_guard
+                    bits_ref = sdr.active_bits
+                    tx.after_commit(lambda g=guard_ref, b=bits_ref: g.update(b, 1))
 
         self.last_activity_ts = now_float
         return RememberResult(
@@ -1273,7 +1506,8 @@ class SynapseEngine:
                         ctx_raw = json.loads(row["context_meta_json"])
                         tb = TrustBucket(row["trust_bucket"])
                         sdr_bytes = bytes(row["sdr_blob"])
-                        expected_hash = compute_episode_content_hash(
+                        stored_hash = str(row["content_hash"])
+                        hash_ok, expected_hash = self._verify_episode_hash(
                             episode_id=ep_id,
                             sdr_blob=sdr_bytes,
                             canonical_triples=triples_raw,
@@ -1281,9 +1515,9 @@ class SynapseEngine:
                             trust_bucket=tb,
                             created_at=int(row["created_at"]),
                             context_meta=ctx_raw,
+                            stored_hash=stored_hash,
                         )
-                        stored_hash = str(row["content_hash"])
-                        if not hmac.compare_digest(expected_hash, stored_hash):
+                        if not hash_ok:
                             corrupted_to_lock.append(
                                 (ep_id, expected_hash, stored_hash, str(row["ca3_seed"]), tb)
                             )
@@ -1845,6 +2079,11 @@ class SynapseEngine:
             now_float = self._time_fn()
             now_int = int(now_float)
             now_iso = self._now_iso(now_float)
+            candidate_limit = (
+                max(batch_size, min(120, batch_size * 4))
+                if self.config.quantum.use_qubo_replay
+                else batch_size
+            )
             with self.storage.read_connection(consistent_snapshot=True) as rconn:
                 ep_rows = rconn.execute(
                     """
@@ -1852,6 +2091,7 @@ class SynapseEngine:
                            e.canonical_triples, e.raw_summary_ref, e.trust_bucket,
                            e.consolidation_stage, e.status, e.content_hash, e.created_at,
                            e.tags_json, COALESCE(e.version, 1) AS version,
+                           h.replay_priority,
                            COALESCE(h.ca3_attractor_seed, '[]') AS ca3_seed
                     FROM episodic_traces e
                     JOIN hippocampal_indices h ON h.episode_id = e.episode_id
@@ -1862,7 +2102,7 @@ class SynapseEngine:
                     ORDER BY h.replay_priority DESC, e.created_at ASC
                     LIMIT ?
                     """,
-                    (now_iso, batch_size),
+                    (now_iso, candidate_limit),
                 ).fetchall()
                 chains = self._extract_active_sequence_chains(rconn)
 
@@ -1875,7 +2115,8 @@ class SynapseEngine:
                 ctx_raw = json.loads(row["context_meta_json"])
                 tb = TrustBucket(row["trust_bucket"])
                 sdr_bytes = bytes(row["sdr_blob"])
-                expected_hash = compute_episode_content_hash(
+                stored_hash = str(row["content_hash"])
+                hash_ok, expected_hash = self._verify_episode_hash(
                     episode_id=ep_id,
                     sdr_blob=sdr_bytes,
                     canonical_triples=triples_raw,
@@ -1883,9 +2124,9 @@ class SynapseEngine:
                     trust_bucket=tb,
                     created_at=int(row["created_at"]),
                     context_meta=ctx_raw,
+                    stored_hash=stored_hash,
                 )
-                stored_hash = str(row["content_hash"])
-                if not hmac.compare_digest(expected_hash, stored_hash):
+                if not hash_ok:
                     corrupted_items.append((ep_id, expected_hash, stored_hash, str(row["ca3_seed"]), tb))
                     continue
                 valid_episodes.append(
@@ -1896,6 +2137,7 @@ class SynapseEngine:
                         "trust_bucket": tb,
                         "stage": float(row["consolidation_stage"]),
                         "version": int(row["version"]),
+                        "replay_priority": float(row["replay_priority"]),
                     }
                 )
                 raw_txt = row["raw_summary_ref"]
@@ -1920,6 +2162,33 @@ class SynapseEngine:
             if corrupted_items:
                 self._quarantine_corrupted_episodes(corrupted_items)
                 total_corrupted += len(corrupted_items)
+
+            if self.config.quantum.use_qubo_replay and len(valid_episodes) > batch_size:
+                n_cand = len(valid_episodes)
+                relevances = np.asarray(
+                    [max(0.05, float(ep["replay_priority"])) for ep in valid_episodes],
+                    dtype=np.float64,
+                )
+                bit_sets = [set(ep["bits"]) for ep in valid_episodes]
+                sim_matrix = np.zeros((n_cand, n_cand), dtype=np.float64)
+                for i in range(n_cand):
+                    sim_matrix[i, i] = 1.0
+                    bi = bit_sets[i]
+                    for j in range(i + 1, n_cand):
+                        bj = bit_sets[j]
+                        union_len = len(bi | bj)
+                        jac = (len(bi & bj) / float(union_len)) if union_len else 0.0
+                        sim_matrix[i, j] = jac
+                        sim_matrix[j, i] = jac
+                selected_idx = qubo_select_diverse_replay_batch(
+                    relevances=relevances,
+                    similarity_matrix=sim_matrix,
+                    batch_size=min(batch_size, n_cand),
+                    redundancy_weight=self.config.quantum.qubo_redundancy_weight,
+                    seed=42,
+                )
+                valid_episodes = [valid_episodes[i] for i in selected_idx]
+                sleep_inputs = [sleep_inputs[i] for i in selected_idx]
 
             if not valid_episodes and not chains:
                 continue
@@ -2274,7 +2543,9 @@ class SynapseEngine:
             trust_bucket=new_trust,
             created_at=original_created_at,
             context_meta=ctx_json_dict,
+            algorithm=self.config.quantum.hash_algorithm,
         )
+        new_phasor_blob = self._compute_phasor_blob(eff_triples)
 
         updated_node_ids: list[str] = []
         resolved_conflicts: list[str] = []
@@ -2299,7 +2570,8 @@ class SynapseEngine:
                 UPDATE episodic_traces
                 SET agent_id = ?, sdr_blob = ?, active_bits_json = ?,
                     context_meta_json = ?, canonical_triples = ?, raw_summary_ref = ?,
-                    trust_bucket = ?, is_labilized = 0, content_hash = ?, updated_at = ?
+                    trust_bucket = ?, is_labilized = 0, content_hash = ?, updated_at = ?,
+                    phasor_angles_blob = ?
                 WHERE episode_id = ?
                 """,
                 (
@@ -2312,6 +2584,7 @@ class SynapseEngine:
                     new_trust.value,
                     new_hash,
                     now_int,
+                    new_phasor_blob,
                     target_episode_id,
                 ),
             )

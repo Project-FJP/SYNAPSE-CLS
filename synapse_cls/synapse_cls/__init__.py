@@ -1,4 +1,4 @@
-from synapse_cls.config import SynapseConfig
+from synapse_cls.config import QuantumMathConfig, SynapseConfig
 from synapse_cls.core.engine import (
     BackgroundSleepScheduler,
     EpisodeNotFoundError,
@@ -40,6 +40,7 @@ from synapse_cls.models import (
     ProceduralPolicySummary,
     ProvenanceRecord,
     PruningResult,
+    QuantumWalkHit,
     ReasoningPathRecord,
     RecallResult,
     ReconsolidateResult,
@@ -75,6 +76,8 @@ __all__ = [
     "ProceduralPolicySummary",
     "ProvenanceRecord",
     "PruningResult",
+    "QuantumMathConfig",
+    "QuantumWalkHit",
     "RateLimitExceededError",
     "ReasoningPathRecord",
     "RecallResult",

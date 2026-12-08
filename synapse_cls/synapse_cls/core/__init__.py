@@ -33,6 +33,14 @@ from synapse_cls.core.procedural import (
     BasalGangliaProceduralMemory,
     ProceduralPolicyRecord,
 )
+from synapse_cls.core.quantum_math import (
+    LowRankTensorProjector,
+    OnlineSDRMarginGuard,
+    QuantumWalkGraphReasoner,
+    QuantumWalkResult,
+    UnitaryPhasorSpace,
+    qubo_select_diverse_replay_batch,
+)
 from synapse_cls.core.sdr import (
     FeatureVectorizer,
     FlyHash,
@@ -43,11 +51,22 @@ from synapse_cls.core.sdr import (
     sdr_recall_overlap,
     unpack_bits,
 )
+from synapse_cls.core.security import (
+    AgentSignatureProvider,
+    HMACSHA256SignatureProvider,
+    NullSignatureProvider,
+)
 from synapse_cls.core.semantic import (
     NeocorticalSemanticMemory,
     SemanticEdgeRecord,
     SemanticNodeRecord,
     compute_consensus_prototype,
+)
+from synapse_cls.core.semantic_encoder import (
+    CharNGramFallbackEmbedder,
+    FlyHashProjector,
+    HybridSemanticSDREncoder,
+    OnnxMiniLMEmbedder,
 )
 from synapse_cls.core.sleep_pipeline import (
     SLEEP_OUTPUT_SCHEMA,
@@ -77,9 +96,11 @@ from synapse_cls.core.working_memory import WorkingMemoryBuffer, WorkingMemorySl
 
 __all__ = [
     "AgentRolePreset",
+    "AgentSignatureProvider",
     "BackgroundSleepScheduler",
     "BasalGangliaProceduralMemory",
     "CANONICAL_PREDICATES",
+    "CharNGramFallbackEmbedder",
     "ClaudeHaikuSleepClient",
     "DOMAIN_ALIASES",
     "DeterministicExtractor",
@@ -87,13 +108,22 @@ __all__ = [
     "ExtractionResult",
     "FeatureVectorizer",
     "FlyHash",
+    "FlyHashProjector",
     "GovernanceDeniedError",
+    "HMACSHA256SignatureProvider",
     "HippocampalMemorySystem",
+    "HybridSemanticSDREncoder",
     "InvertedSDRIndex",
+    "LowRankTensorProjector",
     "MemoryPresetConfig",
     "NeocorticalSemanticMemory",
+    "NullSignatureProvider",
     "OllamaSleepClient",
+    "OnlineSDRMarginGuard",
+    "OnnxMiniLMEmbedder",
     "ProceduralPolicyRecord",
+    "QuantumWalkGraphReasoner",
+    "QuantumWalkResult",
     "ROLE_DEFAULTS",
     "RateLimitExceededError",
     "SDREncoder",
@@ -108,6 +138,7 @@ __all__ = [
     "SleepLLMClient",
     "SynapseEngine",
     "TemporalSemanticTriple",
+    "UnitaryPhasorSpace",
     "WorkingMemoryBuffer",
     "WorkingMemorySlot",
     "WriteTransactionContext",
@@ -124,6 +155,7 @@ __all__ = [
     "multi_hop_reason",
     "pack_bits",
     "parse_iso_ms",
+    "qubo_select_diverse_replay_batch",
     "recall_temporal_window",
     "recency_weight",
     "resolve_conflict",

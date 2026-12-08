@@ -45,3 +45,12 @@ test('buildLocalTimelineEvents filters strictly by window and location', () => {
   const conflicts = buildLocalOpenConflicts(state);
   assert.ok(conflicts.length > 0);
 });
+
+test('runLocalMultiHopReason with useQuantumWalk computes normalized hub probabilities without unverified nodes', () => {
+  const res = runLocalMultiHopReason('Firmware-Update', 3, 0.25, true);
+  const hits = res.quantum_walk_discoveries ?? [];
+  assert.ok(hits.length >= 2);
+  assert.ok(hits.every((h) => !h.is_seed && h.label !== 'Forum-Gerücht'));
+  const totalProb = hits.reduce((sum, h) => sum + h.probability, 0);
+  assert.ok(Math.abs(totalProb - 1.0) < 0.01);
+});

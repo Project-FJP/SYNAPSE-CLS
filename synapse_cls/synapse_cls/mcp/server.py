@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from synapse_cls.core.engine import SynapseEngine
+from synapse_cls.core.engine import GovernanceDeniedError, SynapseEngine
 from synapse_cls.core.extensions import (
     build_agent_briefing,
     export_knowledge_markdown,
@@ -10,7 +10,7 @@ from synapse_cls.core.extensions import (
     recall_temporal_window,
     resolve_conflict,
 )
-from synapse_cls.models import ContextMetadata, SemanticTriple
+from synapse_cls.models import ContextMetadata, SemanticTriple, TrustBucket
 
 
 class SynapseMCPTools:
@@ -159,6 +159,8 @@ class SynapseMCPTools:
         max_hops: int = 3,
         min_edge_weight: float = 0.25,
         max_paths: int = 10,
+        use_quantum_walk: bool | None = None,
+        evolution_time: float = 1.5,
     ) -> dict[str, Any]:
         res = multi_hop_reason(
             self.engine,
@@ -167,6 +169,8 @@ class SynapseMCPTools:
             max_hops=max_hops,
             min_edge_weight=min_edge_weight,
             max_paths=max_paths,
+            use_quantum_walk=use_quantum_walk,
+            evolution_time=evolution_time,
         )
         return res.model_dump(mode="json")
 
@@ -226,6 +230,64 @@ class SynapseMCPTools:
             approve=approve,
         )
         return res.model_dump(mode="json")
+
+    def get_quantum_status(self) -> dict[str, Any]:
+        sem_enc = self.engine.encoder.semantic_encoder
+        return {
+            "semantic_backend": sem_enc.backend_name,
+            "low_rank_enabled": sem_enc.low_rank_enabled,
+            "low_rank_compression_ratio": round(sem_enc.compression_ratio, 4),
+            "embedding_cache_size": sem_enc.cache_size,
+            "phasor_active": self.engine.phasor_space is not None,
+            "phasor_dim": (
+                self.engine.phasor_space.dim
+                if self.engine.phasor_space is not None
+                else self.engine.config.quantum.phasor_dim
+            ),
+            "margin_guard": {
+                "enabled": self.engine.margin_guard is not None,
+                "ready": self.engine.margin_guard.is_ready if self.engine.margin_guard is not None else False,
+                "pos_updates": self.engine.margin_guard.pos_updates if self.engine.margin_guard is not None else 0,
+                "neg_updates": self.engine.margin_guard.neg_updates if self.engine.margin_guard is not None else 0,
+            },
+            "config": self.engine.config.quantum.model_dump(mode="json"),
+        }
+
+    def set_quantum_config(
+        self,
+        agent_id: str = "system_admin",
+        semantic_backend: str | None = None,
+        use_low_rank_projection: bool | None = None,
+        use_phasor_binding: bool | None = None,
+        use_qubo_replay: bool | None = None,
+        use_quantum_walk_reasoning: bool | None = None,
+        use_sdr_margin_guard: bool | None = None,
+        hash_algorithm: str | None = None,
+    ) -> dict[str, Any]:
+        policy = self.engine.get_agent_policy(agent_id)
+        if (
+            policy is None
+            or policy.is_quarantined
+            or policy.max_trust_bucket.rank < TrustBucket.SYSTEM_UI.rank
+        ):
+            self.engine._log_governance_denial(
+                agent_id, "QUANTUM_CONFIG_UPDATE", "INSUFFICIENT_PRIVILEGES"
+            )
+            raise GovernanceDeniedError(
+                f"{agent_id!r} besitzt keine Berechtigung zur Änderung der Quantum-Konfiguration."
+            )
+        self.engine.set_quantum_config(
+            {
+                "semantic_backend": semantic_backend,
+                "use_low_rank_projection": use_low_rank_projection,
+                "use_phasor_binding": use_phasor_binding,
+                "use_qubo_replay": use_qubo_replay,
+                "use_quantum_walk_reasoning": use_quantum_walk_reasoning,
+                "use_sdr_margin_guard": use_sdr_margin_guard,
+                "hash_algorithm": hash_algorithm,
+            }
+        )
+        return self.get_quantum_status()
 
 
 def create_mcp_server(engine: SynapseEngine, name: str = "SYNAPSE-CLS") -> Any:
@@ -356,6 +418,8 @@ def create_mcp_server(engine: SynapseEngine, name: str = "SYNAPSE-CLS") -> Any:
         max_hops: int = 3,
         min_edge_weight: float = 0.25,
         max_paths: int = 10,
+        use_quantum_walk: bool | None = None,
+        evolution_time: float = 1.5,
     ) -> dict[str, Any]:
         return tools.reason_multi_hop(
             query_text=query_text,
@@ -363,6 +427,8 @@ def create_mcp_server(engine: SynapseEngine, name: str = "SYNAPSE-CLS") -> Any:
             max_hops=max_hops,
             min_edge_weight=min_edge_weight,
             max_paths=max_paths,
+            use_quantum_walk=use_quantum_walk,
+            evolution_time=evolution_time,
         )
 
     @mcp.tool()
@@ -409,6 +475,32 @@ def create_mcp_server(engine: SynapseEngine, name: str = "SYNAPSE-CLS") -> Any:
             agent_id=agent_id,
             triple_id=triple_id,
             approve=approve,
+        )
+
+    @mcp.tool()
+    def get_quantum_status() -> dict[str, Any]:
+        return tools.get_quantum_status()
+
+    @mcp.tool()
+    def set_quantum_config(
+        agent_id: str = "system_admin",
+        semantic_backend: str | None = None,
+        use_low_rank_projection: bool | None = None,
+        use_phasor_binding: bool | None = None,
+        use_qubo_replay: bool | None = None,
+        use_quantum_walk_reasoning: bool | None = None,
+        use_sdr_margin_guard: bool | None = None,
+        hash_algorithm: str | None = None,
+    ) -> dict[str, Any]:
+        return tools.set_quantum_config(
+            agent_id=agent_id,
+            semantic_backend=semantic_backend,
+            use_low_rank_projection=use_low_rank_projection,
+            use_phasor_binding=use_phasor_binding,
+            use_qubo_replay=use_qubo_replay,
+            use_quantum_walk_reasoning=use_quantum_walk_reasoning,
+            use_sdr_margin_guard=use_sdr_margin_guard,
+            hash_algorithm=hash_algorithm,
         )
 
     @mcp.resource("synapse://context/briefing")

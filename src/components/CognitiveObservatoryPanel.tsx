@@ -22,6 +22,7 @@ import type {
   MultiHopReasoningResult,
   OpenConflictDetail,
   OutputFormatMode,
+  QuantumStatusPayload,
   TemporalEventRecord,
   TemporalSemanticTripleRecord,
   TrustBucketName,
@@ -32,6 +33,7 @@ import {
   buildLocalMarkdownExport,
   buildLocalOpenConflicts,
   buildLocalTimelineEvents,
+  DEFAULT_LOCAL_QUANTUM_STATUS,
   formatTriplesLocally,
   PRESET_CONFIGS,
   runLocalMultiHopReason,
@@ -102,8 +104,12 @@ export function CognitiveObservatoryPanel({
   const [reasonQuery, setReasonQuery] = useState('Firmware-Update');
   const [reasonSymbols, setReasonSymbols] = useState('');
   const [maxHops, setMaxHops] = useState(3);
+  const [useQuantumWalk, setUseQuantumWalk] = useState(true);
+  const [quantumStatus, setQuantumStatus] = useState<QuantumStatusPayload>(
+    DEFAULT_LOCAL_QUANTUM_STATUS
+  );
   const [reasonResult, setReasonResult] = useState<MultiHopReasoningResult>(() =>
-    runLocalMultiHopReason('Firmware-Update', 3, 0.25)
+    runLocalMultiHopReason('Firmware-Update', 3, 0.25, true)
   );
 
   // Tab 3: Conflicts
@@ -134,15 +140,17 @@ export function CognitiveObservatoryPanel({
     if (!isLive) {
       setTimelineEvents(buildLocalTimelineEvents(state, startTsInput, endTsInput, locationFilter));
       setConflicts(buildLocalOpenConflicts(state));
+      setQuantumStatus(DEFAULT_LOCAL_QUANTUM_STATUS);
       return;
     }
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [pRes, cRes, hRes] = await Promise.all([
+      const [pRes, cRes, hRes, qRes] = await Promise.all([
         fetch(`${apiBase}/preset`, { signal: AbortSignal.timeout(3000) }),
         fetch(`${apiBase}/api/conflicts/detailed`, { signal: AbortSignal.timeout(3000) }),
         fetch(`${apiBase}/api/hypotheses?status=hypothesis`, { signal: AbortSignal.timeout(3000) }),
+        fetch(`${apiBase}/api/quantum/status`, { signal: AbortSignal.timeout(3000) }),
       ]);
       if (pRes.ok) {
         setPreset((await pRes.json()) as MemoryPresetConfig);
@@ -152,6 +160,9 @@ export function CognitiveObservatoryPanel({
       }
       if (hRes.ok) {
         setHypotheses((await hRes.json()) as TemporalSemanticTripleRecord[]);
+      }
+      if (qRes.ok) {
+        setQuantumStatus((await qRes.json()) as QuantumStatusPayload);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Fehler beim Laden der API-Daten');
@@ -299,7 +310,7 @@ export function CognitiveObservatoryPanel({
   async function handleMultiHopReason() {
     setErrorMsg(null);
     if (!isLive) {
-      const res = runLocalMultiHopReason(reasonQuery, maxHops, 0.25);
+      const res = runLocalMultiHopReason(reasonQuery, maxHops, 0.25, useQuantumWalk);
       setReasonResult(res);
       onNotify(`Graph-Suche: ${res.paths.length} Kausalpfade gefunden`);
       return;
@@ -319,6 +330,8 @@ export function CognitiveObservatoryPanel({
           max_hops: maxHops,
           min_edge_weight: 0.25,
           max_paths: 10,
+          use_quantum_walk: useQuantumWalk,
+          evolution_time: 1.5,
         }),
         signal: AbortSignal.timeout(5000),
       });
@@ -483,6 +496,28 @@ export function CognitiveObservatoryPanel({
               <span>Obsidian .md</span>
             </button>
           </div>
+        </div>
+
+        {/* v5.0 Runtime Math & Encoder Summary */}
+        <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-outline-variant/60 font-mono text-[10px] text-on-surface-variant">
+          <span className="px-1.5 py-0.5 rounded-[4px] bg-surface border border-outline-variant">
+            Semantik: {quantumStatus.semantic_backend}
+          </span>
+          <span className="px-1.5 py-0.5 rounded-[4px] bg-surface border border-outline-variant tabular-nums">
+            Low-Rank: {quantumStatus.low_rank_enabled ? `Aktiv (${quantumStatus.low_rank_compression_ratio.toFixed(1)}x)` : 'Standard'}
+          </span>
+          <span className="px-1.5 py-0.5 rounded-[4px] bg-surface border border-outline-variant">
+            Phasor: {quantumStatus.phasor_active ? `Aktiv (${quantumStatus.phasor_dim}d)` : 'Aus'}
+          </span>
+          <span className="px-1.5 py-0.5 rounded-[4px] bg-surface border border-outline-variant">
+            QUBO-Replay: {quantumStatus.config.use_qubo_replay ? 'Aktiv' : 'Aus'}
+          </span>
+          <span className="px-1.5 py-0.5 rounded-[4px] bg-surface border border-outline-variant">
+            MarginGuard: {quantumStatus.margin_guard.enabled ? (quantumStatus.margin_guard.ready ? 'Bereit' : 'Lernt') : 'Aus'}
+          </span>
+          <span className="px-1.5 py-0.5 rounded-[4px] bg-surface border border-outline-variant">
+            Hash: {quantumStatus.config.hash_algorithm}
+          </span>
         </div>
 
         {/* Status / Loading / Error Banners */}
@@ -759,6 +794,15 @@ export function CognitiveObservatoryPanel({
                 ))}
               </select>
             </div>
+            <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[5px] bg-surface border border-outline-variant text-[11px] text-on-surface cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={useQuantumWalk}
+                onChange={(e) => setUseQuantumWalk(e.target.checked)}
+                className="accent-primary cursor-pointer"
+              />
+              <span className="font-mono">Quantum Walk</span>
+            </label>
             <button
               type="button"
               onClick={() => void handleMultiHopReason()}
@@ -767,6 +811,24 @@ export function CognitiveObservatoryPanel({
               Pfade berechnen
             </button>
           </div>
+
+          {useQuantumWalk && (reasonResult.quantum_walk_discoveries?.length ?? 0) > 0 && (
+            <div className="bg-surface border border-outline-variant rounded-[6px] p-2.5 flex flex-col gap-1.5">
+              <span className="font-mono text-[11px] font-semibold text-primary">
+                Quantum-Walk-Interferenz (Hubs &amp; verdeckte Nachbarn, quarantaenisierte Knoten gesperrt)
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                {reasonResult.quantum_walk_discoveries?.map((hit) => (
+                  <span
+                    key={hit.node_id}
+                    className="font-mono text-[10px] px-2 py-0.5 rounded-[4px] bg-primary-container/60 border border-primary/40 text-on-surface tabular-nums"
+                  >
+                    {hit.label} · p={(hit.probability * 100).toFixed(1)}%
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
 
           {reasonResult.paths.length === 0 ? (
             <p className="text-[12px] text-on-surface-variant py-6 text-center bg-surface rounded-[6px] border border-outline-variant">

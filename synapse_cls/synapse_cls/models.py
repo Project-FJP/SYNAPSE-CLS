@@ -8,6 +8,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from synapse_cls.core.security import AgentSignatureProvider
+
 
 class TrustBucket(str, Enum):
     """Monotone Vertrauenshierarchie für Akteure, Knoten und Rekonsolidierung."""
@@ -285,6 +287,19 @@ class ReasoningPathRecord(BaseModel):
     chain_text: str
     end_triples: tuple[SemanticTriple, ...] = Field(default_factory=tuple)
 
+    @property
+    def readable_chain(self) -> str:
+        return self.chain_text
+
+
+class QuantumWalkHit(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    node_id: str
+    concept_label: str
+    probability: float = Field(ge=0.0, le=1.0)
+    trust_bucket: TrustBucket
+
 
 class MultiHopReasoningResult(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -292,6 +307,7 @@ class MultiHopReasoningResult(BaseModel):
     query_text: str | None = None
     seed_node_ids: tuple[str, ...] = Field(default_factory=tuple)
     paths: tuple[ReasoningPathRecord, ...] = Field(default_factory=tuple)
+    quantum_walk_discoveries: tuple[QuantumWalkHit, ...] = Field(default_factory=tuple)
     visited_node_count: int = Field(ge=0)
     latency_ms: float = Field(ge=0.0)
 
@@ -342,8 +358,9 @@ def compute_episode_content_hash(
     trust_bucket: TrustBucket | str,
     created_at: int,
     context_meta: ContextMetadata | dict[str, Any],
+    algorithm: str = "sha256",
 ) -> str:
-    """Berechnet den kanonischen SHA-256-Hash mit längenpräfigiertem Framing."""
+    """Berechnet den kanonischen Content-Hash (Standard: SHA-256) mit längenpräfigiertem Framing."""
     triples_payload = [
         t.model_dump(mode="json") if isinstance(t, SemanticTriple) else t
         for t in canonical_triples
@@ -365,7 +382,16 @@ def compute_episode_content_hash(
         canonical_json(ctx_payload).encode("utf-8"),
     ]
 
-    hasher = hashlib.sha256()
+    algo = algorithm.strip().lower()
+    if algo == "sha256":
+        hasher = hashlib.sha256()
+    elif algo == "sha3_256":
+        hasher = hashlib.sha3_256()
+    elif algo == "blake2b":
+        hasher = hashlib.blake2b(digest_size=32)
+    else:
+        raise ValueError(f"Nicht unterstützter Hash-Algorithmus: {algorithm!r}")
+
     for frame in frames:
         hasher.update(struct.pack(">I", len(frame)))
         hasher.update(frame)

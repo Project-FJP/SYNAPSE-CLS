@@ -6,12 +6,38 @@ import type {
   MultiHopReasoningResult,
   OpenConflictDetail,
   OutputFormatMode,
+  QuantumStatusPayload,
+  QuantumWalkHit,
   ReasoningPathRecord,
   SemanticTripleRecord,
   TemporalEventRecord,
   TemporalSemanticTripleRecord,
   TrustBucketName,
 } from '../types/synapse';
+
+export const DEFAULT_LOCAL_QUANTUM_STATUS: QuantumStatusPayload = {
+  semantic_backend: 'char_ngram_fallback',
+  low_rank_enabled: false,
+  low_rank_compression_ratio: 1.0,
+  embedding_cache_size: 0,
+  phasor_active: false,
+  phasor_dim: 512,
+  margin_guard: {
+    enabled: false,
+    ready: false,
+    pos_updates: 0,
+    neg_updates: 0,
+  },
+  config: {
+    semantic_backend: 'ngram',
+    use_low_rank_projection: false,
+    use_phasor_binding: false,
+    use_qubo_replay: false,
+    use_quantum_walk_reasoning: false,
+    use_sdr_margin_guard: false,
+    hash_algorithm: 'sha256',
+  },
+};
 
 export const PRESET_CONFIGS: Record<MemoryPresetName, MemoryPresetConfig> = {
   synapse_cls: {
@@ -228,7 +254,8 @@ const LOCAL_GRAPH_EDGES: Record<string, LocalGraphEdge[]> = {
 export function runLocalMultiHopReason(
   queryText: string,
   maxHops = 3,
-  minEdgeWeight = 0.25
+  minEdgeWeight = 0.25,
+  useQuantumWalk = false
 ): MultiHopReasoningResult {
   const qLower = queryText.trim().toLowerCase();
   const seeds = Object.keys(LOCAL_GRAPH_EDGES).filter(
@@ -289,11 +316,37 @@ export function runLocalMultiHopReason(
     }
   }
 
+  let quantumWalkDiscoveries: QuantumWalkHit[] = [];
+  if (useQuantumWalk) {
+    const startSet = new Set(startNodes);
+    const amplitude = new Map<string, number>();
+    for (const path of paths) {
+      const targetLabel = path.node_labels[path.node_labels.length - 1];
+      if (!targetLabel || startSet.has(targetLabel) || path.min_trust_bucket === 'UNVERIFIED_CHAT') {
+        continue;
+      }
+      amplitude.set(targetLabel, (amplitude.get(targetLabel) ?? 0) + path.path_score);
+    }
+    const total = Array.from(amplitude.values()).reduce((acc, v) => acc + v, 0);
+    if (total > 0) {
+      quantumWalkDiscoveries = Array.from(amplitude.entries())
+        .map(([label, score]) => ({
+          node_id: `node_${label.toLowerCase().replace(/\s+/g, '_')}`,
+          label,
+          probability: Number((score / total).toFixed(4)),
+          is_seed: false,
+        }))
+        .sort((a, b) => b.probability - a.probability)
+        .slice(0, 6);
+    }
+  }
+
   return {
     query_text: queryText || null,
     seed_node_ids: startNodes.map((s) => `node_${s.toLowerCase()}`),
     paths: paths.sort((a, b) => b.path_score - a.path_score),
     latency_ms: 1.4,
+    quantum_walk_discoveries: quantumWalkDiscoveries,
   };
 }
 

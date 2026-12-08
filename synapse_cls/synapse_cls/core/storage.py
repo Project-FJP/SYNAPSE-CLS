@@ -36,7 +36,8 @@ DDL_STATEMENTS: tuple[str, ...] = (
         version              INTEGER NOT NULL DEFAULT 1,
         expires_at_iso       TEXT,
         soft_deleted_at_iso  TEXT,
-        role_preset          TEXT DEFAULT 'worker'
+        role_preset          TEXT DEFAULT 'worker',
+        phasor_angles_blob   BLOB
     );
     """,
     "CREATE INDEX IF NOT EXISTS idx_ep_status ON episodic_traces(status, consolidation_stage);",
@@ -218,6 +219,13 @@ DDL_STATEMENTS: tuple[str, ...] = (
         created_at           INTEGER NOT NULL
     );
     """,
+    """
+    CREATE TABLE IF NOT EXISTS system_kv_state (
+        key                  TEXT PRIMARY KEY,
+        value_json           TEXT NOT NULL,
+        updated_at           INTEGER NOT NULL
+    );
+    """,
 )
 
 DEFAULT_AGENT_POLICIES: tuple[tuple[str, str, int, int, int, int, int], ...] = (
@@ -233,6 +241,7 @@ _EPISODIC_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("expires_at_iso", "TEXT"),
     ("soft_deleted_at_iso", "TEXT"),
     ("role_preset", "TEXT DEFAULT 'worker'"),
+    ("phasor_angles_blob", "BLOB"),
 )
 
 

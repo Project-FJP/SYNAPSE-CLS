@@ -63,11 +63,43 @@ export interface ReasoningPathRecord {
   end_triples: SemanticTripleRecord[];
 }
 
+export interface QuantumWalkHit {
+  node_id: string;
+  label: string;
+  probability: number;
+  is_seed: boolean;
+}
+
 export interface MultiHopReasoningResult {
   query_text: string | null;
   seed_node_ids: string[];
   paths: ReasoningPathRecord[];
   latency_ms: number;
+  quantum_walk_discoveries?: QuantumWalkHit[];
+}
+
+export interface QuantumStatusPayload {
+  semantic_backend: string;
+  low_rank_enabled: boolean;
+  low_rank_compression_ratio: number;
+  embedding_cache_size: number;
+  phasor_active: boolean;
+  phasor_dim: number;
+  margin_guard: {
+    enabled: boolean;
+    ready: boolean;
+    pos_updates: number;
+    neg_updates: number;
+  };
+  config: {
+    semantic_backend: 'auto' | 'onnx' | 'ngram';
+    use_low_rank_projection: boolean;
+    use_phasor_binding: boolean;
+    use_qubo_replay: boolean;
+    use_quantum_walk_reasoning: boolean;
+    use_sdr_margin_guard: boolean;
+    hash_algorithm: 'sha256' | 'sha3_256' | 'blake2b';
+  };
 }
 
 export interface ConflictEndpointSummary {

@@ -11,6 +11,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 from synapse_cls.config import SynapseConfig
+from synapse_cls.core.semantic_encoder import HybridSemanticSDREncoder
 from synapse_cls.models import ContextMetadata, SDREncodingResult, SemanticTriple
 
 _KV_TOKEN_RE = re.compile(r"\b([a-zA-Z0-9_\-\.]{1,32}:[a-zA-Z0-9_\-\./:@]{1,64})\b")
@@ -194,6 +195,7 @@ class SDREncoder:
         vectorizer: FeatureVectorizer | None = None,
     ) -> None:
         self.config = config or SynapseConfig()
+        self._has_custom_vectorizer = vectorizer is not None
         self.vectorizer: FeatureVectorizer = vectorizer or SignedNGramFeatureVectorizer(
             dimension=self.config.feature_dim,
             ngram_min=self.config.ngram_min,
@@ -208,6 +210,31 @@ class SDREncoder:
             density=self.config.fly_projection_density,
             seed=self.config.fly_seed,
             bit_offset=self.config.semantic_start,
+        )
+        self.semantic_encoder = HybridSemanticSDREncoder(
+            semantic_backend=self.config.quantum.semantic_backend,
+            semantic_model_name=self.config.quantum.semantic_model_name,
+            semantic_local_files_only=self.config.quantum.semantic_local_files_only,
+            use_low_rank_projection=self.config.quantum.use_low_rank_projection,
+            low_rank_bond_dim=self.config.quantum.low_rank_bond_dim,
+            out_dim=self.config.semantic_size,
+            k_active=self.config.semantic_k,
+            seed=self.config.fly_seed,
+            bit_offset=self.config.semantic_start,
+            density=self.config.fly_projection_density,
+        )
+
+    def configure_semantic(self, config: SynapseConfig | None = None) -> None:
+        """Synchronisiert das Semantik-Backend & Low-Rank-Flag und leert den Embedding-Cache."""
+        if config is not None:
+            self.config = config
+        self.semantic_encoder.reconfigure(
+            semantic_backend=self.config.quantum.semantic_backend,
+            semantic_model_name=self.config.quantum.semantic_model_name,
+            semantic_local_files_only=self.config.quantum.semantic_local_files_only,
+            use_low_rank_projection=self.config.quantum.use_low_rank_projection,
+            low_rank_bond_dim=self.config.quantum.low_rank_bond_dim,
+            k_active=self.config.semantic_k,
         )
 
     @staticmethod
@@ -313,6 +340,8 @@ class SDREncoder:
         words = _WORD_RE.findall((text or "").lower())
         auto_aliases = expand_aliases(words)
         merged_aliases = list(dict.fromkeys([*(aliases or ()), *auto_aliases]))
+        if not self._has_custom_vectorizer:
+            return self.semantic_encoder.encode(text=text, aliases=merged_aliases or None)
         alias_suffix = " ".join(al.replace(":", "_") for al in merged_aliases)
         combined = f"{text or ''} {alias_suffix}".strip()
         feature_vec = self.vectorizer.vectorize(combined)
