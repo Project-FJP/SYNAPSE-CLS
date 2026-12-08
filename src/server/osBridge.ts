@@ -22,6 +22,7 @@ export interface ProcessProfileDef {
   description: string;
   command: string;
   args: string[];
+  env?: Record<string, string>;
   adapter: 'core' | 'hermes' | 'claude';
 }
 
@@ -103,7 +104,7 @@ async function readJsonOrDefault<T>(filePath: string, fallback: T): Promise<T> {
 
 export function createDefaultProfiles(workspaceDir: string): ProcessProfileDef[] {
   const workerScript = path.resolve(workspaceDir, 'scripts', 'synapse-worker.mjs');
-  const pythonCoreScript = path.resolve(workspaceDir, 'synapse_cls.py');
+  const synapsePkgRoot = path.resolve(workspaceDir, 'synapse_cls');
   const pythonBin = process.platform === 'win32' ? 'python' : 'python3';
 
   return [
@@ -133,10 +134,15 @@ export function createDefaultProfiles(workspaceDir: string): ProcessProfileDef[]
     },
     {
       id: 'python-core-selftest',
-      name: 'Python Core Engine Check (synapse_cls.py)',
-      description: 'Prüft die lokale Python-SYNAPSE-CLS-Engine',
+      name: 'Python Core Engine Check (synapse_cls)',
+      description: 'Prüft das modulare Python-Paket synapse_cls (--mode selftest)',
       command: pythonBin,
-      args: [pythonCoreScript],
+      args: ['-m', 'synapse_cls', '--mode', 'selftest'],
+      env: {
+        PYTHONPATH: process.env.PYTHONPATH
+          ? `${synapsePkgRoot}${path.delimiter}${process.env.PYTHONPATH}`
+          : synapsePkgRoot,
+      },
       adapter: 'core',
     },
   ];
@@ -278,6 +284,7 @@ export function createOsBridge(options: OsBridgeOptions): OsBridgeHandle {
       let settled = false;
       const child = spawn(def.command, def.args, {
         cwd: workspaceDir,
+        env: def.env ? { ...process.env, ...def.env } : process.env,
         shell: false,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,

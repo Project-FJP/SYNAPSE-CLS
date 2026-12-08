@@ -43,6 +43,9 @@ all = [
     "pyyaml>=6.0",
 ]
 
+[project.scripts]
+synapse-cls = "synapse_cls.__main__:main"
+
 [tool.setuptools.packages.find]
 include = ["synapse_cls*"]
 

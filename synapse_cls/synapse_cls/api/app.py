@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
@@ -170,6 +173,13 @@ class HypothesisReviewRequest(BaseModel):
     approve: bool = True
 
 
+class PolicySelectRequest(BaseModel):
+    context_cues: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+    goal: str = ""
+    top_k: int = Field(default=1, ge=1, le=20)
+
+
 def _build_quantum_status_payload(engine: SynapseEngine) -> dict[str, Any]:
     sem_enc = engine.encoder.semantic_encoder
     return {
@@ -194,19 +204,151 @@ def _build_quantum_status_payload(engine: SynapseEngine) -> dict[str, Any]:
 
 
 def create_app(engine: SynapseEngine) -> FastAPI:
-    app = FastAPI(title="SYNAPSE-CLS API", version="5.0.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if not engine._initialized:
+            engine.initialize(hydrate=True)
+        engine.start_sleep_scheduler(poll_interval_seconds=1.0)
+        try:
+            yield
+        finally:
+            engine.stop_sleep_scheduler()
+
+    app = FastAPI(title="SYNAPSE-CLS API", version="5.0.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
+            "version": "5.0.0",
             "preset": engine.config.preset.name,
+            "semantic_backend": engine.encoder.semantic_encoder.backend_name,
+            "sleep_scheduler_running": bool(
+                engine._sleep_scheduler is not None and engine._sleep_scheduler.is_running
+            ),
             "indexed_entries": len(engine.index),
             "working_memory_slots": len(engine.working_memory),
             "ca3_active_episodes": engine.hippocampus.active_episode_count(),
             "ca3_pairs": engine.hippocampus.ca3_pair_count(),
             "semantic_nodes": len(engine.semantic_memory.list_nodes()),
             "procedural_policies": len(engine.procedural_memory),
+        }
+
+    @app.get("/api/state")
+    def api_state() -> dict[str, Any]:
+        open_conflicts = engine.list_conflicts(state=ConflictResolutionState.OPEN, limit=500)
+        return {
+            "semantic_backend": engine.encoder.semantic_encoder.backend_name,
+            "hms_trace_count": engine.hippocampus.active_episode_count(),
+            "ca3_pair_refcount_size": engine.hippocampus.ca3_pair_count(),
+            "nsm_node_count": len(engine.semantic_memory.list_nodes()),
+            "nsm_edge_count": len(engine.semantic_memory.list_edges()),
+            "bgpm_policy_count": len(engine.procedural_memory),
+            "wm_slot_count": len(engine.working_memory),
+            "conflict_trace_count": len(open_conflicts),
+            "indexed_entries": len(engine.index),
+            "preset": engine.config.preset.name,
+        }
+
+    @app.get("/api/episodes/recent")
+    def api_recent_episodes(limit: int = Query(default=20, ge=1, le=200)) -> dict[str, Any]:
+        if not engine._initialized:
+            engine.initialize(hydrate=True)
+        now_iso = engine._now_iso()
+        open_conflict_targets = {
+            c.new_episode_id for c in engine.list_conflicts(state=ConflictResolutionState.OPEN, limit=500)
+        }
+        episodes: list[dict[str, Any]] = []
+        with engine.storage.read_connection(consistent_snapshot=True) as rconn:
+            rows = rconn.execute(
+                """
+                SELECT episode_id, agent_id, created_at, trust_bucket, status,
+                       raw_text, triples_json, tags_json, replay_priority, consolidation_stage
+                FROM episodic_traces
+                WHERE soft_deleted_at_iso IS NULL
+                  AND (expires_at_iso IS NULL OR expires_at_iso > ?)
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (now_iso, limit),
+            ).fetchall()
+            for r in rows:
+                ep_id = str(r["episode_id"])
+                ep_status = str(r["status"])
+                if ep_status in ("QUARANTINED", "CORRUPTED"):
+                    ver_status = "QUARANTINED"
+                elif ep_id in open_conflict_targets:
+                    ver_status = "CONFLICTING"
+                else:
+                    tb = TrustBucket(str(r["trust_bucket"]))
+                    ver_status = "VERIFIED" if tb.rank >= TrustBucket.VERIFIED_AGENT.rank else "UNVERIFIED"
+                triples_raw = json.loads(r["triples_json"]) if r["triples_json"] else []
+                tags_raw = json.loads(r["tags_json"]) if r["tags_json"] else []
+                created_sec = int(r["created_at"])
+                episodes.append(
+                    {
+                        "trace_id": ep_id,
+                        "created_at_ms": created_sec * 1000 if created_sec < 10_000_000_000 else created_sec,
+                        "source_origin": str(r["agent_id"]),
+                        "verification_status": ver_status,
+                        "source_trust_tier": TrustBucket(str(r["trust_bucket"])).default_ca3_weight,
+                        "summary": str(r["raw_text"] or ""),
+                        "triples": [
+                            {
+                                "subject": str(t.get("subject", "")),
+                                "predicate": str(t.get("predicate", "")),
+                                "object": str(t.get("object", "")),
+                                "source_trace_id": ep_id,
+                            }
+                            for t in triples_raw
+                            if isinstance(t, dict)
+                        ],
+                        "tags": [str(tag) for tag in tags_raw],
+                        "salience": float(r["replay_priority"]),
+                        "consolidated": float(r["consolidation_stage"]) > 0.0,
+                    }
+                )
+        return {"episodes": episodes}
+
+    @app.post("/api/policy/select")
+    def api_select_policy(req: PolicySelectRequest) -> dict[str, Any]:
+        cues = [*req.context_cues, *req.tags]
+        query_text = req.goal.strip() or (" ".join(cues) if cues else None)
+        if not query_text and not cues:
+            return {"policy": None}
+        sdr = engine.encoder.encode(text=query_text, symbols=cues or None)
+        matches = engine.procedural_memory.match_policies(
+            sdr.active_bits,
+            min_overlap=1,
+            top_k=req.top_k,
+        )
+        if not matches:
+            return {"policy": None}
+        best_pol, _score = matches[0]
+        summary = best_pol.to_summary()
+        action_seq = [
+            json.dumps(step, ensure_ascii=False) if isinstance(step, dict) else str(step)
+            for step in summary.action_plan
+        ]
+        return {
+            "policy": {
+                "policy_id": summary.policy_id,
+                "expected_reward": summary.q_value,
+                "action_sequence": action_seq,
+                "trigger_tags": list(summary.source_episode_ids),
+            }
         }
 
     @app.post("/remember", response_model=RememberResult)

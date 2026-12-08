@@ -68,7 +68,7 @@ const SUB_TABS: { id: ObservatorySubView; label: string; icon: React.ComponentTy
   { id: 'retrieval', label: 'Retrieval & Audit', icon: Search },
   { id: 'consolidation', label: 'Schlaf & Pruning', icon: Layers },
   { id: 'simulator', label: 'Trace-Simulator', icon: Activity },
-  { id: 'cognitive', label: 'Kognition v4.0', icon: GitBranch },
+  { id: 'cognitive', label: 'Kognition v5.0', icon: GitBranch },
 ];
 
 export function MainObservatoryWindow({

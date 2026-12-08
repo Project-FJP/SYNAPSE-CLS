@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import re
-import struct
 import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
@@ -11,21 +9,12 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 from synapse_cls.config import SynapseConfig
-from synapse_cls.core.semantic_encoder import HybridSemanticSDREncoder
+from synapse_cls.core.semantic_encoder import HybridSemanticSDREncoder, blake2b_u64
 from synapse_cls.models import ContextMetadata, SDREncodingResult, SemanticTriple
 
 _KV_TOKEN_RE = re.compile(r"\b([a-zA-Z0-9_\-\.]{1,32}:[a-zA-Z0-9_\-\./:@]{1,64})\b")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _WORD_RE = re.compile(r"[a-z0-9äöüß_]+", re.IGNORECASE)
-
-
-def _blake2b_u64(token: str, personalization: bytes = b"SYNAPSE1") -> int:
-    digest = hashlib.blake2b(
-        token.encode("utf-8"),
-        digest_size=8,
-        person=personalization,
-    ).digest()
-    return struct.unpack("<Q", digest)[0]
 
 
 def pack_bits(active_bits: Sequence[int] | np.ndarray, total_bits: int = 8192) -> bytes:
@@ -133,7 +122,7 @@ class SignedNGramFeatureVectorizer:
         buf = [0.0] * self._dim
         dim = self._dim
         for feat, weight in features:
-            h = _blake2b_u64(feat, personalization=b"SYN_FEAT")
+            h = blake2b_u64(feat, personalization=b"SYN_FEAT")
             idx = h % dim
             sign = 1.0 if ((h >> 32) & 1) == 0 else -1.0
             buf[idx] += sign * weight
@@ -196,20 +185,20 @@ class SDREncoder:
     ) -> None:
         self.config = config or SynapseConfig()
         self._has_custom_vectorizer = vectorizer is not None
-        self.vectorizer: FeatureVectorizer = vectorizer or SignedNGramFeatureVectorizer(
-            dimension=self.config.feature_dim,
-            ngram_min=self.config.ngram_min,
-            ngram_max=self.config.ngram_max,
-        )
-        if self.vectorizer.dimension != self.config.feature_dim:
+        self._vectorizer: FeatureVectorizer | None = vectorizer
+        if self._vectorizer is not None and self._vectorizer.dimension != self.config.feature_dim:
             raise ValueError("Vectorizer-Dimension stimmt nicht mit config.feature_dim überein.")
-        self.fly_hash = FlyHash(
-            input_dim=self.config.feature_dim,
-            output_dim=self.config.semantic_size,
-            k=self.config.semantic_k,
-            density=self.config.fly_projection_density,
-            seed=self.config.fly_seed,
-            bit_offset=self.config.semantic_start,
+        self._fly_hash: FlyHash | None = (
+            FlyHash(
+                input_dim=self.config.feature_dim,
+                output_dim=self.config.semantic_size,
+                k=self.config.semantic_k,
+                density=self.config.fly_projection_density,
+                seed=self.config.fly_seed,
+                bit_offset=self.config.semantic_start,
+            )
+            if self._has_custom_vectorizer
+            else None
         )
         self.semantic_encoder = HybridSemanticSDREncoder(
             semantic_backend=self.config.quantum.semantic_backend,
@@ -223,6 +212,29 @@ class SDREncoder:
             bit_offset=self.config.semantic_start,
             density=self.config.fly_projection_density,
         )
+
+    @property
+    def vectorizer(self) -> FeatureVectorizer:
+        if self._vectorizer is None:
+            self._vectorizer = SignedNGramFeatureVectorizer(
+                dimension=self.config.feature_dim,
+                ngram_min=self.config.ngram_min,
+                ngram_max=self.config.ngram_max,
+            )
+        return self._vectorizer
+
+    @property
+    def fly_hash(self) -> FlyHash:
+        if self._fly_hash is None:
+            self._fly_hash = FlyHash(
+                input_dim=self.config.feature_dim,
+                output_dim=self.config.semantic_size,
+                k=self.config.semantic_k,
+                density=self.config.fly_projection_density,
+                seed=self.config.fly_seed,
+                bit_offset=self.config.semantic_start,
+            )
+        return self._fly_hash
 
     def configure_semantic(self, config: SynapseConfig | None = None) -> None:
         """Synchronisiert das Semantik-Backend & Low-Rank-Flag und leert den Embedding-Cache."""
@@ -297,7 +309,7 @@ class SDREncoder:
         scores: dict[int, float] = {}
         for tok in tokens:
             for slot_rank in range(slots_per_token):
-                h = _blake2b_u64(f"{tok}#{slot_rank}", personalization=personalization)
+                h = blake2b_u64(f"{tok}#{slot_rank}", personalization=personalization)
                 local_bit = int(h % size)
                 tie = ((h >> 40) & 0xFFFF) * 1e-9
                 slot_score = (1.0 - 0.1 * slot_rank) + tie

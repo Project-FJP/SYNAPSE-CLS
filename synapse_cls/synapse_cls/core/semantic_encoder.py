@@ -18,13 +18,16 @@ from synapse_cls.core.quantum_math import LowRankTensorProjector
 _WORD_RE = re.compile(r"[a-z0-9äöüß_]+", re.IGNORECASE)
 
 
-def _blake2b_u64(token: str, personalization: bytes = b"SYN_EMB1") -> int:
+def blake2b_u64(token: str, personalization: bytes = b"SYN_EMB1") -> int:
     digest = hashlib.blake2b(
         token.encode("utf-8"),
         digest_size=8,
         person=personalization,
     ).digest()
     return struct.unpack("<Q", digest)[0]
+
+
+_blake2b_u64 = blake2b_u64
 
 
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -90,7 +93,7 @@ class CharNGramFallbackEmbedder:
 
         buf = np.zeros(self.dim, dtype=np.float32)
         for feat, weight in features:
-            h = _blake2b_u64(feat, personalization=b"SYN_EMB1")
+            h = blake2b_u64(feat, personalization=b"SYN_EMB1")
             idx = int(h % self.dim)
             sign = 1.0 if ((h >> 32) & 1) == 0 else -1.0
             buf[idx] += sign * weight

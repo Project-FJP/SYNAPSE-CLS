@@ -55,3 +55,22 @@ export async function getBackendJson<T = Record<string, unknown>>(
   }
   return data;
 }
+
+export async function putBackendJson<T = Record<string, unknown>>(
+  apiBase: string,
+  path: string,
+  payload: unknown
+): Promise<T> {
+  const cleanBase = apiBase.replace(/\/+$/, '');
+  const res = await fetch(`${cleanBase}${path}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(5000),
+  });
+  const data = (await res.json()) as T & { detail?: string };
+  if (!res.ok) {
+    throw new Error(data.detail || `HTTP ${res.status}`);
+  }
+  return data;
+}

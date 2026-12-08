@@ -51,7 +51,6 @@ from synapse_cls.core.temporal_models import (
     AgentRolePreset,
     MemoryPresetConfig,
     TemporalSemanticTriple,
-    is_functional_predicate,
     iso_after_seconds,
     map_role_preset_to_trust,
     parse_iso_ms,
@@ -112,6 +111,7 @@ class BackgroundSleepScheduler:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_consolidated_activity_ts: float = -1.0
+        self._last_purge_ts: float = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -136,13 +136,28 @@ class BackgroundSleepScheduler:
         now = self._engine._time_fn()
         last_activity = self._engine.last_activity_ts
         idle_elapsed = now - last_activity
+        result: ConsolidationResult | None = None
         if (
             last_activity > self._last_consolidated_activity_ts
             and idle_elapsed >= float(self._engine.config.idle_sleep_seconds)
         ):
             self._last_consolidated_activity_ts = last_activity
-            return self._engine.consolidate_and_replay()
-        return None
+            result = self._engine.consolidate_and_replay()
+            try:
+                self._engine.purge_expired_soft_deletes()
+                self._last_purge_ts = now
+            except Exception:
+                pass
+        elif (
+            idle_elapsed >= float(self._engine.config.idle_sleep_seconds)
+            and (now - self._last_purge_ts) >= max(60.0, float(self._engine.config.idle_sleep_seconds))
+        ):
+            self._last_purge_ts = now
+            try:
+                self._engine.purge_expired_soft_deletes()
+            except Exception:
+                pass
+        return result
 
     def _run_loop(self) -> None:
         while not self._stop_event.wait(timeout=self._poll_interval):

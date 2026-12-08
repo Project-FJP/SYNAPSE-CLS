@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import datetime as dt
 import json
 import os
 import re
@@ -20,6 +19,7 @@ from synapse_cls.core.temporal_models import (
     is_functional_predicate,
     utc_now_iso,
 )
+from synapse_cls.models import canonical_json
 
 SLEEP_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -313,10 +313,6 @@ class SafeMultiPhaseSleepPipeline:
             for tok in term_tokens
         )
 
-    @staticmethod
-    def _canonical_json(data: Any) -> str:
-        return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
     def run_cycle(
         self,
         conn: sqlite3.Connection,
@@ -476,7 +472,7 @@ class SafeMultiPhaseSleepPipeline:
                             tt.subject,
                             tt.predicate,
                             tt.obj,
-                            self._canonical_json(list(tt.tags)),
+                            canonical_json(list(tt.tags)),
                             1 if tt.functional else 0,
                             1 if tt.negated else 0,
                             tt.created_at_iso,
@@ -595,7 +591,7 @@ class SafeMultiPhaseSleepPipeline:
                         subj,
                         pred,
                         obj,
-                        self._canonical_json(unique_sup),
+                        canonical_json(unique_sup),
                         1 if is_functional_predicate(pred) else 0,
                         eff_now_iso,
                         eff_now_iso,

@@ -124,6 +124,11 @@ test('OS Bridge starts, monitors, restarts, and stops real OS worker processes a
     });
     assert.equal(exportRes.status, 200);
 
+    const procListRes = await fetch(`${ctx.baseUrl}/processes`);
+    assert.equal(procListRes.status, 200);
+    const procList = (await procListRes.json()) as { processes: { id: string }[] };
+    assert.ok(procList.processes.some((p) => p.id === 'python-core-selftest'));
+
     const termRes = await fetch(`${ctx.baseUrl}/terminal`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

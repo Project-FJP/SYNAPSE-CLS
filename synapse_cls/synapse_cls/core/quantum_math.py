@@ -94,11 +94,6 @@ class UnitaryPhasorSpace:
         vec = self._scale * np.exp(1j * angles)
         return self._l2_normalize(vec)
 
-    def unitary_time_step(self, psi: np.ndarray, steps: int = 1) -> np.ndarray:
-        """Normerhaltende unitäre Phasenrotation über `steps` diskrete Zeitschritte."""
-        rot = np.exp(1j * self._time_omega * float(steps))
-        return self._l2_normalize(np.asarray(psi, dtype=np.complex128) * rot)
-
     @staticmethod
     def fidelity_kernel(psi: np.ndarray, phi: np.ndarray) -> float:
         """Quanten-inspirierter Fidelity-Kernel |<psi|phi>|^2 in [0.0, 1.0]."""

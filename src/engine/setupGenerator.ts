@@ -2,7 +2,7 @@ export type TargetOS = 'macos' | 'linux' | 'windows';
 
 export type SetupTab = 'desktop' | 'claude_code' | 'github';
 
-export const RELEASE_VERSION = 'v2.1.0';
+export const RELEASE_VERSION = 'v5.0.0';
 
 export const GITHUB_TOPICS = [
   'ai-memory',
@@ -25,13 +25,13 @@ export const REPO_CHECKLIST_ITEMS: RepoChecklistItem[] = [
   {
     id: 'gitignore',
     fileName: '.gitignore',
-    summaryDe: 'Schützt .venv/, *.pkl, synapse_state.pkl*, node_modules/ & .env',
+    summaryDe: 'Schützt .venv/, *.db-wal, *.pkl, node_modules/ & .env',
     ready: true,
   },
   {
-    id: 'requirements',
-    fileName: 'requirements.txt',
-    summaryDe: 'fastapi, uvicorn, mcp, pydantic, httpx, psutil',
+    id: 'pyproject',
+    fileName: 'synapse_cls/pyproject.toml',
+    summaryDe: 'synapse-cls v5.0.0 (numpy, pydantic, [api,mcp,semantic,llm,dev])',
     ready: true,
   },
   {
@@ -43,20 +43,20 @@ export const REPO_CHECKLIST_ITEMS: RepoChecklistItem[] = [
   {
     id: 'readme',
     fileName: 'README.md',
-    summaryDe: 'Englische GitHub-Doku für Vite/src/, FastAPI & Claude MCP (v2.1.0)',
+    summaryDe: 'Englische GitHub-Doku für synapse_cls v5.0, FastAPI, FastMCP & Observatory UI',
     ready: true,
   },
 ];
 
 export const CORE_MCP_TOOLS = [
-  { name: 'remember_episode', descDe: 'Strukturierte Fakten-Tripel speichern' },
-  { name: 'remember_text', descDe: 'Freitext-Extraktion (Standard: unverified)' },
-  { name: 'recall_memory', descDe: 'CA3-Pattern-Completion aus Teil-Cues' },
-  { name: 'run_sleep_cycle', descDe: 'Offline-Replay in den Neokortex' },
-  { name: 'forget_tag', descDe: 'Deterministisches Cascade-Unlearning' },
-  { name: 'get_memory_state', descDe: 'Live-Metriken & Konfliktstatus lesen' },
-  { name: 'correct_or_update_episode', descDe: 'Episode labilisieren & rekonsolidieren' },
-  { name: 'select_action_policy', descDe: 'Prozedurale BGPM-Policy abrufen' },
+  { name: 'remember', descDe: 'Episoden & Fakten-Tripel unter Trust-Governance speichern' },
+  { name: 'recall', descDe: 'CA3-Pattern-Completion mit Provenance & Verdict' },
+  { name: 'reconsolidate', descDe: 'Episode labilisieren & Konflikte auflösen' },
+  { name: 'unlearn_tag', descDe: 'Deterministisches Cascade-Unlearning + WAL-Checkpoint' },
+  { name: 'query_timeline', descDe: 'Zeitfenster- & Orts-Abfrage (TCM)' },
+  { name: 'reason_multi_hop', descDe: 'Multi-Hop-Graph & Quantum-Walk-Interferenz' },
+  { name: 'get_quantum_status', descDe: 'Semantik-Backend, Phasor & MarginGuard prüfen' },
+  { name: 'set_quantum_config', descDe: 'v5.0 Quantum-/Encoder-Flags governance-geschützt setzen' },
 ] as const;
 
 export function getDefaultRepoPath(os: TargetOS): string {
@@ -131,8 +131,10 @@ export function buildClaudeDesktopConfig(
   const base = normalizeRepoPath(os, rawRepoPath);
   const { pythonBinRel } = getClaudePaths(os);
   const command = joinOsPath(os, base, pythonBinRel);
-  const serverScript = joinOsPath(os, base, 'synapse_server.py');
-  const args = includeMcpMode ? [serverScript, '--mode', 'mcp'] : [serverScript];
+  const dbPath = joinOsPath(os, base, 'synapse_memory.db');
+  const args = includeMcpMode
+    ? ['-m', 'synapse_cls', '--mode', 'mcp', '--db-path', dbPath]
+    : ['-m', 'synapse_cls', '--db-path', dbPath];
 
   return JSON.stringify(
     {
@@ -156,9 +158,9 @@ export function buildClaudeCodeCommand(
   const base = normalizeRepoPath(os, rawRepoPath);
   const { pythonBinRel } = getClaudePaths(os);
   const command = quoteIfNeeded(joinOsPath(os, base, pythonBinRel));
-  const serverScript = quoteIfNeeded(joinOsPath(os, base, 'synapse_server.py'));
+  const dbPath = quoteIfNeeded(joinOsPath(os, base, 'synapse_memory.db'));
   const tail = includeMcpMode ? ' --mode mcp' : '';
-  return `claude mcp add synapse-cls -s user -- ${command} ${serverScript}${tail}`;
+  return `claude mcp add synapse-cls -s user -- ${command} -m synapse_cls${tail} --db-path ${dbPath}`;
 }
 
 export function buildVenvQuickstartCommands(os: TargetOS): string {
@@ -168,15 +170,15 @@ export function buildVenvQuickstartCommands(os: TargetOS): string {
     'cd SYNAPSE-CLS-0.01',
     'python3 -m venv .venv',
     venvActivateCmd,
-    'pip install -r requirements.txt',
-    'python3 synapse_cls.py',
+    'pip install -e "./synapse_cls[api,mcp]"',
+    'python -m synapse_cls --mode selftest',
   ].join('\n');
 }
 
 export function buildGitHubPushCommands(): string {
   return [
-    'git add .gitignore requirements.txt LICENSE README.md package.json src/',
-    `git commit -m "release(${RELEASE_VERSION}): add MIT license, requirements.txt, README & Claude setup generator"`,
+    'git add .gitignore requirements.txt LICENSE README.md package.json synapse_cls/ src/ .github/',
+    `git commit -m "release(${RELEASE_VERSION}): modular synapse_cls v5.0 CLI, API/UI alignment & cleanup"`,
     'git push origin main',
   ].join('\n');
 }
@@ -186,9 +188,8 @@ export function buildGitHubReleaseNotes(version: string = RELEASE_VERSION): stri
     `## SYNAPSE-CLS ${version}`,
     '',
     '### Highlights',
-    '- **SYNAPSE-CLS v2.1 Core (`synapse_cls.py`):** Sparse SDR memory kernel with hippocampal CA3 pattern completion, neocortical semantic consolidation, basal ganglia procedural policies, and deterministic GDPR cascade unlearning.',
-    '- **FastAPI + FastMCP Server (`synapse_server.py`):** Atomic persistence (`os.replace`), thread-safe locking, LLM-to-triple extraction, REST telemetry endpoints, and 8 MCP tools for Claude Desktop / Claude Code.',
-    '- **Observatory UI (`src/`):** 5-view clinical observability console with Cognitive Overview, Retrieval & Source Audit, Consolidation & Pruning, Connected AI Agents (MCP) including interactive Claude Setup Generator, and Trace Simulator.',
-    '- **Repository Readiness:** Hardened `.gitignore`, `requirements.txt`, MIT `LICENSE` (Project-FJP), and full English `README.md`.',
+    '- **SYNAPSE-CLS v5.0 Package (`synapse_cls/`):** Modular Python 3.12+ engine with SQLite-WAL, 8,192-bit SDR FlyHash/Low-Rank semantic encoding, Unitary Phasor binding, Online MarginGuard, QUBO replay, and Quantum Walk multi-hop reasoning.',
+    '- **Unified CLI, FastAPI & FastMCP (`python -m synapse_cls`):** Supports `--mode api`, `--mode mcp`, and `--mode selftest` with background idle-sleep consolidation, CORS, and 14 MCP tools.',
+    '- **Observatory UI (`src/`):** 6-window desktop & Hermes/Claude shell synchronized directly against `synapse_cls/api/app.py` with v5.0 quantum telemetry and interactive Claude setup generator.',
   ].join('\n');
 }

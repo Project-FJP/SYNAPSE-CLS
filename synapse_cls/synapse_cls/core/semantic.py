@@ -183,6 +183,10 @@ class NeocorticalSemanticMemory:
         with self._lock:
             return list(self._nodes.values())
 
+    def list_edges(self) -> list[SemanticEdgeRecord]:
+        with self._lock:
+            return list(self._edges.values())
+
     def upsert_edge(self, edge: SemanticEdgeRecord) -> None:
         with self._lock:
             self._edges[edge.edge_id] = edge

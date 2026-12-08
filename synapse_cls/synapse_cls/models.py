@@ -8,7 +8,6 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from synapse_cls.core.security import AgentSignatureProvider
 
 
 class TrustBucket(str, Enum):

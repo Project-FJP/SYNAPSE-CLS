@@ -37,7 +37,13 @@ import {
   toggleMinimizeWindow,
   type ViewportBounds,
 } from './core/windowManager';
-import { getBackendJson, postBackendJson, probeBackendHealth, type BackendConnectionStatus } from './engine/apiClient';
+import {
+  getBackendJson,
+  postBackendJson,
+  probeBackendHealth,
+  putBackendJson,
+  type BackendConnectionStatus,
+} from './engine/apiClient';
 import { osClient } from './engine/osClient';
 import {
   cascadeUnlearnTag,
@@ -623,11 +629,13 @@ export default function App() {
   async function handleRunSleepReplay() {
     if (backend.mode === 'connected') {
       try {
-        const res = await postBackendJson<{ consolidated_count?: number }>(backend.apiBase, '/api/sleep', {
-          replay_steps: 8,
+        const res = await postBackendJson<{ episodes_replayed?: number }>(backend.apiBase, '/sleep', {
+          batch_size: 50,
+          consolidation_step: 0.5,
+          cycles: 1,
         });
         await syncFromBackend(backend.apiBase);
-        showToast(`Sleep Replay abgeschlossen · ${res.consolidated_count ?? 0} konsolidiert`, 'success');
+        showToast(`Sleep Replay abgeschlossen · ${res.episodes_replayed ?? 0} replayed`, 'success');
         return;
       } catch {
         // fallback to local engine
@@ -644,9 +652,21 @@ export default function App() {
   async function handleExecutePruning() {
     if (backend.mode === 'connected') {
       try {
-        const res = await postBackendJson<{ pruned_trace_ids?: string[] }>(backend.apiBase, '/api/prune', {});
+        const res = await postBackendJson<{
+          compressed_episodes?: number;
+          pruned_hippocampal_indices?: number;
+          rolled_back?: boolean;
+        }>(backend.apiBase, '/prune', {
+          agent_id: 'system_admin',
+        });
         await syncFromBackend(backend.apiBase);
-        showToast(`Live-Pruning abgeschlossen · ${res.pruned_trace_ids?.length ?? 0} bereinigt`, 'success');
+        const total = (res.compressed_episodes ?? 0) + (res.pruned_hippocampal_indices ?? 0);
+        showToast(
+          res.rolled_back
+            ? 'Live-Pruning per 4-%-Circuit-Breaker zurückgerollt'
+            : `Live-Pruning abgeschlossen · ${total} komprimiert/bereinigt`,
+          res.rolled_back ? 'warn' : 'success'
+        );
         return;
       } catch {
         // fallback
@@ -671,7 +691,11 @@ export default function App() {
     const cleanTag = rawTag.replace(/^retention_tag:\s*/i, '').trim() || 'pii_user42';
     if (backend.mode === 'connected') {
       try {
-        await postBackendJson(backend.apiBase, '/api/forget', { tag: cleanTag });
+        await postBackendJson(backend.apiBase, '/unlearn', {
+          agent_id: 'system_admin',
+          tag: cleanTag,
+          checkpoint_wal: true,
+        });
         await syncFromBackend(backend.apiBase);
       } catch {
         // keep local synchronized
@@ -693,10 +717,10 @@ export default function App() {
     trustedInternal: boolean;
   }) {
     if (backend.mode === 'connected' && params.trustedInternal) {
-      postBackendJson(backend.apiBase, '/api/reconsolidate', {
-        trace_id: params.traceId,
-        new_facts: [{ subject: params.subject, predicate: params.predicate, object: params.object }],
-        trusted_internal: params.trustedInternal,
+      postBackendJson(backend.apiBase, '/reconsolidate', {
+        agent_id: 'system_admin',
+        target_episode_id: params.traceId,
+        new_triples: [{ subject: params.subject, predicate: params.predicate, object: params.object, confidence: 1.0 }],
       })
         .then(() => syncFromBackend(backend.apiBase))
         .catch(() => {});
@@ -718,10 +742,15 @@ export default function App() {
     trustedInternal: boolean;
   }) {
     if (backend.mode === 'connected') {
-      postBackendJson(backend.apiBase, '/api/remember_text', {
+      postBackendJson(backend.apiBase, '/remember', {
+        agent_id: params.trustedInternal ? 'system_admin' : 'hermes',
         text: params.text,
         tags: [params.sourceOrigin],
-        trusted_internal: params.trustedInternal,
+        requested_trust: params.trustedInternal
+          ? 'TRUSTED_INTERNAL'
+          : params.sourceTrustTier >= 0.7
+            ? 'VERIFIED_AGENT'
+            : 'UNVERIFIED_CHAT',
       })
         .then(() => syncFromBackend(backend.apiBase))
         .catch(() => {});
@@ -743,26 +772,33 @@ export default function App() {
       ? async (query: string) => {
           try {
             const res = await postBackendJson<{
-              matched_trace_id: string | null;
-              confidence: string;
+              verdict: string;
               semantic_triples: { subject: string; predicate: string; object: string }[];
-              llm_context: string;
-              ca3_score: number;
               reconstructed_gap_ratio: number;
-              matched_text: string;
-              semantic_backend?: string;
-            }>(backend.apiBase, '/api/recall_text', { text: query, top_k: 5 });
+              provenance: {
+                record_id: string;
+                agent_id?: string | null;
+                trust_bucket: string;
+              }[];
+              formatted_output?: { formatted?: string } | null;
+            }>(backend.apiBase, '/recall', { query_text: query, top_k: 5 });
+
+            const primaryProv = res.provenance?.[0];
+            const isVerified = res.verdict === 'gesichert' || res.verdict === 'wahrscheinlich';
+            const tripleSummary = res.semantic_triples
+              .map((t) => `${t.subject} ${t.predicate} ${t.object}`)
+              .join(' · ');
 
             return {
-              matchedTraceId: res.matched_trace_id,
-              confidence: Number((res.ca3_score || 0.72).toFixed(2)),
-              verified: res.confidence === 'VERIFIED' || res.confidence === 'PROBABLE',
+              matchedTraceId: primaryProv?.record_id ?? null,
+              confidence: Number(Math.max(0.1, 1 - (res.reconstructed_gap_ratio ?? 0.2)).toFixed(2)),
+              verified: isVerified,
               gapRatioPct: Math.max(0, Math.min(100, Math.round((res.reconstructed_gap_ratio ?? 0.1) * 100))),
-              summary: res.matched_text || res.llm_context || 'Kein Treffer in CA3.',
-              sourceOrigin: res.matched_trace_id ? 'TRUSTED_INTERNAL' : 'semantic_prior',
-              trustTier: res.confidence === 'VERIFIED' ? 0.94 : 0.65,
-              sequenceEpoch: res.matched_trace_id ? `trace:${res.matched_trace_id}` : 'semantic_prior',
-              semanticBackend: res.semantic_backend,
+              summary: res.formatted_output?.formatted || tripleSummary || 'Kein Treffer in CA3.',
+              sourceOrigin: primaryProv?.agent_id || primaryProv?.trust_bucket || 'semantic_prior',
+              trustTier: res.verdict === 'gesichert' ? 0.94 : isVerified ? 0.78 : 0.45,
+              sequenceEpoch: primaryProv ? `trace:${primaryProv.record_id}` : 'semantic_prior',
+              semanticBackend: backend.semanticBackend,
             };
           } catch {
             return null;
@@ -796,6 +832,18 @@ export default function App() {
       : undefined;
 
   function handleUpdateAgentTrust(agentId: string, trust: number) {
+    if (backend.mode === 'connected') {
+      const maxTrustBucket =
+        trust >= 0.9
+          ? 'TRUSTED_INTERNAL'
+          : trust >= 0.7
+            ? 'VERIFIED_AGENT'
+            : 'UNVERIFIED_CHAT';
+      void putBackendJson(backend.apiBase, `/agents/${encodeURIComponent(agentId)}/policy`, {
+        admin_agent_id: 'dashboard_ui',
+        max_trust_bucket: maxTrustBucket,
+      }).catch(() => {});
+    }
     setState((prev) => ({
       ...prev,
       agents: prev.agents.map((a) => (a.id === agentId ? { ...a, sourceTrustTier: trust } : a)),
@@ -803,15 +851,21 @@ export default function App() {
   }
 
   function handleToggleAgentQuarantine(agentId: string) {
+    const target = state.agents.find((a) => a.id === agentId);
+    const nextQ = target ? !target.quarantined : true;
+    if (backend.mode === 'connected') {
+      void putBackendJson(backend.apiBase, `/agents/${encodeURIComponent(agentId)}/policy`, {
+        admin_agent_id: 'dashboard_ui',
+        is_quarantined: nextQ,
+      }).catch(() => {});
+    }
     setState((prev) => {
-      const target = prev.agents.find((a) => a.id === agentId);
-      const nextQ = target ? !target.quarantined : true;
       showToast(`${target?.name ?? agentId} ${nextQ ? 'unter Quarantäne' : 'freigegeben'}`, nextQ ? 'warn' : 'success');
       return {
         ...prev,
         agents: prev.agents.map((a) =>
           a.id === agentId
-            ? { ...a, quarantined: !a.quarantined, permissions: !a.quarantined ? 'READ ONLY' : 'READ + WRITE' }
+            ? { ...a, quarantined: nextQ, permissions: nextQ ? 'READ ONLY' : 'READ + WRITE' }
             : a
         ),
       };
