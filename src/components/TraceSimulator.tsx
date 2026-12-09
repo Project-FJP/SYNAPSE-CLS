@@ -261,7 +261,7 @@ export function TraceSimulator({ state, onEncodeFreeText, onQueryPolicy, onNotif
               <span className="text-[11px] font-medium uppercase tracking-[0.02em] text-on-surface-variant">
                 Quick Free-Text Encode
               </span>
-              <span className="font-mono text-[11px] text-primary">POST /api/remember_text</span>
+              <span className="font-mono text-[11px] text-primary">POST /remember</span>
             </header>
             <input
               type="text"

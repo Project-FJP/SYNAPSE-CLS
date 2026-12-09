@@ -57,7 +57,7 @@ export function RetrievalAudit({ state, onRecallText, onReconsolidate, onNotify 
   const [reconObject, setReconObject] = useState('stabilized_v2');
   const [reconTrusted, setReconTrusted] = useState(true);
   const [reconStatus, setReconStatus] = useState<{ text: string; ok: boolean | null }>({
-    text: 'POST /api/reconsolidate',
+    text: 'POST /reconsolidate',
     ok: null,
   });
 
