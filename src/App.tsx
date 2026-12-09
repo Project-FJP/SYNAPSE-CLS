@@ -133,7 +133,13 @@ export default function App() {
       const saved = localStorage.getItem(LS_ENGINE_STATE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved) as SynapseObservatoryState;
-        if (parsed && Array.isArray(parsed.episodes) && Array.isArray(parsed.agents)) {
+        if (
+          parsed &&
+          Array.isArray(parsed.episodes) &&
+          Array.isArray(parsed.agents) &&
+          Array.isArray(parsed.predictionErrorHistory) &&
+          Array.isArray(parsed.policies)
+        ) {
           return parsed;
         }
       }
@@ -275,9 +281,15 @@ export default function App() {
         osClient.getProcesses(),
         osClient.getLogs({ limit: settings.logRetentionLimit }),
       ]);
-      setOsHealthStatus(health.status);
-      setProcesses(procs.processes);
-      setLogs(logRes.logs);
+      setOsHealthStatus(
+        health?.status === 'ok' || health?.status === 'degraded' ? health.status : 'offline'
+      );
+      if (Array.isArray(procs?.processes)) {
+        setProcesses(procs.processes);
+      }
+      if (Array.isArray(logRes?.logs)) {
+        setLogs(logRes.logs);
+      }
     } catch {
       setOsHealthStatus('offline');
     }
@@ -493,7 +505,8 @@ export default function App() {
   }, [contextMenu]);
 
   const activeWindowId = useMemo(() => {
-    const open = windows.filter((w) => w.isOpen && !w.isMinimized);
+    const safeWindows = Array.isArray(windows) ? windows : [];
+    const open = safeWindows.filter((w) => w.isOpen && !w.isMinimized);
     if (open.length === 0) return null;
     const topZ = getTopZIndex(open);
     return open.find((w) => w.zIndex === topZ)?.id ?? open[0].id;
@@ -556,7 +569,7 @@ export default function App() {
     try {
       const [sys, diag] = await Promise.all([osClient.getSystemInfo(), osClient.runDiagnostics()]);
       setSystemInfo(sys);
-      setDiagnostics(diag.checks);
+      setDiagnostics(Array.isArray(diag?.checks) ? diag.checks : []);
       await refreshOsData();
       showToast('Systemdiagnose abgeschlossen', 'success');
     } catch (err) {
@@ -895,8 +908,10 @@ export default function App() {
     showToast(`Sitzung registriert: ${name}`, 'success');
   }
 
-  const activeProcessCount = processes.filter((p) => p.status === 'running').length;
-  const openVisibleCount = windows.filter((w) => w.isOpen && !w.isMinimized).length;
+  const safeProcesses = Array.isArray(processes) ? processes : [];
+  const safeWindows = Array.isArray(windows) ? windows : [];
+  const activeProcessCount = safeProcesses.filter((p) => p.status === 'running').length;
+  const openVisibleCount = safeWindows.filter((w) => w.isOpen && !w.isMinimized).length;
 
   return (
     <DesktopShell
@@ -1034,7 +1049,7 @@ export default function App() {
                 onRefreshLogs={() => void refreshOsData()}
                 onClearLogs={() =>
                   void osClient.clearLogs().then((res) => {
-                    setLogs(res.logs);
+                    setLogs(Array.isArray(res?.logs) ? res.logs : []);
                     showToast('Log-Puffer geleert', 'info');
                   })
                 }

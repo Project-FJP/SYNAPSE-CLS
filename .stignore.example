@@ -1,0 +1,9 @@
+# Syncthing Ignore-Template für Obsidian Vault + SYNAPSE-CLS Sync
+# Kopiere diese Datei als `.stignore` in das Root-Verzeichnis deines Obsidian-Vaults.
+
+.obsidian/workspace*.json
+.obsidian/cache
+*.md.tmp
+*.tmp
+*.db-wal
+*.db-shm

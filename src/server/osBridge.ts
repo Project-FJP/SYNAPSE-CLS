@@ -102,10 +102,60 @@ async function readJsonOrDefault<T>(filePath: string, fallback: T): Promise<T> {
   }
 }
 
+export function resolveUnifiedSynapseEnv(): Record<string, string> {
+  const home = os.homedir();
+  const xdgConfig = (process.env.XDG_CONFIG_HOME || '').trim() || path.join(home, '.config');
+  const xdgData = (process.env.XDG_DATA_HOME || '').trim() || path.join(home, '.local', 'share');
+
+  const configDir = (process.env.SYNAPSE_CONFIG_DIR || '').trim() || path.join(xdgConfig, 'synapse-cls');
+  const envFromFile: Record<string, string> = {};
+  const dotEnvPath = path.join(configDir, '.env');
+  try {
+    if (fsSync.existsSync(dotEnvPath)) {
+      const raw = fsSync.readFileSync(dotEnvPath, 'utf8');
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eqIdx = trimmed.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const key = trimmed.slice(0, eqIdx).trim();
+        const val = trimmed.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
+        if (key.startsWith('SYNAPSE_') && val) {
+          envFromFile[key] = val;
+        }
+      }
+    }
+  } catch {
+    // ignore unreadable user .env file
+  }
+
+  const dataDir =
+    (process.env.SYNAPSE_DATA_DIR || envFromFile.SYNAPSE_DATA_DIR || '').trim() ||
+    path.join(xdgData, 'synapse-cls');
+  const dbPath =
+    (process.env.SYNAPSE_DB_PATH || envFromFile.SYNAPSE_DB_PATH || '').trim() ||
+    path.join(dataDir, 'synapse.db');
+  const backupDir =
+    (process.env.SYNAPSE_BACKUP_DIR || envFromFile.SYNAPSE_BACKUP_DIR || '').trim() ||
+    path.join(dataDir, 'backups');
+  const vaultDir =
+    (process.env.SYNAPSE_VAULT_DIR || envFromFile.SYNAPSE_VAULT_DIR || '').trim() ||
+    path.join(dataDir, 'vault');
+
+  return {
+    SYNAPSE_CONFIG_DIR: configDir,
+    SYNAPSE_DATA_DIR: dataDir,
+    SYNAPSE_DB_PATH: dbPath,
+    SYNAPSE_BACKUP_DIR: backupDir,
+    SYNAPSE_VAULT_DIR: vaultDir,
+  };
+}
+
 export function createDefaultProfiles(workspaceDir: string): ProcessProfileDef[] {
   const workerScript = path.resolve(workspaceDir, 'scripts', 'synapse-worker.mjs');
   const synapsePkgRoot = path.resolve(workspaceDir, 'synapse_cls');
   const pythonBin = process.platform === 'win32' ? 'python' : 'python3';
+  const unifiedEnv = resolveUnifiedSynapseEnv();
 
   return [
     {
@@ -114,6 +164,7 @@ export function createDefaultProfiles(workspaceDir: string): ProcessProfileDef[]
       description: 'Lokaler SDR-Index- & Konsolidierungs-Hintergrundprozess',
       command: process.execPath,
       args: [workerScript, '--role=memory', '--interval=4000'],
+      env: unifiedEnv,
       adapter: 'core',
     },
     {
@@ -122,6 +173,7 @@ export function createDefaultProfiles(workspaceDir: string): ProcessProfileDef[]
       description: 'Interleaved Neokortex-Konsolidierungsprozess',
       command: process.execPath,
       args: [workerScript, '--role=sleep', '--interval=5000'],
+      env: unifiedEnv,
       adapter: 'hermes',
     },
     {
@@ -130,6 +182,7 @@ export function createDefaultProfiles(workspaceDir: string): ProcessProfileDef[]
       description: 'Plattformübergreifender MCP-Transport-Adapter',
       command: process.execPath,
       args: [workerScript, '--role=mcp', '--interval=4500'],
+      env: unifiedEnv,
       adapter: 'claude',
     },
     {
@@ -139,6 +192,7 @@ export function createDefaultProfiles(workspaceDir: string): ProcessProfileDef[]
       command: pythonBin,
       args: ['-m', 'synapse_cls', '--mode', 'selftest'],
       env: {
+        ...unifiedEnv,
         PYTHONPATH: process.env.PYTHONPATH
           ? `${synapsePkgRoot}${path.delimiter}${process.env.PYTHONPATH}`
           : synapsePkgRoot,

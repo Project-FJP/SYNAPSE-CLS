@@ -60,8 +60,10 @@ SYNAPSE-CLS is a bio-inspired, model-agnostic long-term memory and continual-lea
 ├── synapse_cls/                         # Primary modular Python package (v5.0.0, Python >=3.12)
 │   ├── pyproject.toml                   # Metadata, dependencies, [api,mcp,semantic,llm,dev,all], CLI script
 │   ├── synapse_cls/
-│   │   ├── __init__.py                  # Public exports (SynapseEngine, SynapseConfig, models)
-│   │   ├── __main__.py                  # CLI entrypoint (--mode api|mcp|selftest, --db-path, --static-dir)
+│   │   ├── __init__.py                  # Public exports (SynapseEngine, SynapseConfig, models, ops)
+│   │   ├── __main__.py                  # CLI entrypoint (--mode api|mcp|selftest, auth & migrations)
+│   │   ├── cli.py                       # Production CLI (`synapse-ctl`: init, serve, backup, sync-obsidian, doctor)
+│   │   ├── ops.py                       # XDG path separation, online SQLite backups, PRAGMA user_version migrations, atomic Obsidian sync
 │   │   ├── config.py                    # Immutable Pydantic SynapseConfig (SDR, Quantum, CA3, WAL, Pruning)
 │   │   ├── models.py                    # TrustBucket, ConfidenceVerdict, SemanticTriple, canonical hashing
 │   │   ├── core/
@@ -81,10 +83,14 @@ SYNAPSE-CLS is a bio-inspired, model-agnostic long-term memory and continual-lea
 │   │   │   ├── security.py              # AgentSignatureProvider & governance guards
 │   │   │   ├── extensions.py            # Timeline queries, Multi-Hop/Quantum Walk, Conflict Resolution
 │   │   │   └── engine.py                # SynapseEngine pipeline, BackgroundSleepScheduler, unlearning
-│   │   ├── api/app.py                   # FastAPI application factory (lifespan, CORS, REST endpoints)
+│   │   ├── api/app.py                   # FastAPI application factory (lifespan, Bearer auth, CORS, REST endpoints)
 │   │   └── mcp/server.py                # 14 FastMCP tools & briefing resource
-│   └── tests/                           # 11 pytest suites (WAL, SDR, WM, CLS, v4/v5 quantum, API & MCP)
+│   └── tests/                           # 12 pytest suites (WAL, SDR, WM, CLS, v4/v5 quantum, API/MCP, Ops & Security)
 ├── synapse_cls.zip                      # Cleanly packaged distribution archive of synapse_cls/
+├── scripts/                             # Operational scripts (install.sh, update.sh, uninstall.sh) & synapse-worker.mjs
+├── docker-compose.yml                   # Container deployment with persistent /data, /vault & mandatory Bearer token
+├── .stignore.example                    # Syncthing ignore template for Obsidian vault sync
+├── .env.example                         # Environment configuration template (paths, host/port, SYNAPSE_API_TOKEN)
 ├── src/                                 # React + TypeScript Observatory UI (Vite)
 │   ├── adapters/                        # Platform adapters (Standalone, Hermes Desktop, Claude)
 │   ├── components/                      # 6 desktop windows + Cognitive visualizations & Claude Setup Panel
@@ -94,8 +100,6 @@ SYNAPSE-CLS is a bio-inspired, model-agnostic long-term memory and continual-lea
 ├── .github/workflows/                   # ci.yml (Python/Frontend CI) & release-exe.yml (Windows EXE)
 └── package.json / LICENSE               # MIT License (Project-FJP)
 ```
-
-> **Legacy Compatibility Scripts:** Root-level v2.1 standalone files (`synapse_cls.py`, `synapse_server.py`, `sqlite_store.py`, `semantic_flyhash.py`, `inverted_index.py`, `test_v3_flyhash.py`, `tests/`) remain temporarily in the repository root for backward compatibility. All new deployments, CI workflows, and Claude/Hermes integrations target `synapse_cls/`.
 
 ---
 
@@ -124,16 +128,18 @@ pytest synapse_cls/tests -v -m "not benchmark"
 
 ### 2. Run the FastAPI Daemon or MCP Server
 
+All entrypoints (`synapse-ctl serve`, `python -m synapse_cls --mode api`, `python -m synapse_cls --mode mcp`, and the OS-Bridge workers) share the unified `SYNAPSE_DB_PATH` (default: `~/.local/share/synapse-cls/synapse.db`, or loaded from `~/.config/synapse-cls/.env`):
+
 ```bash
 # Start FastAPI backend on http://127.0.0.1:8000 (auto-starts BackgroundSleepScheduler)
-python -m synapse_cls --mode api --host 127.0.0.1 --port 8000 --db-path ./synapse_memory.db
+python -m synapse_cls --mode api --host 127.0.0.1 --port 8000 --db-path ~/.local/share/synapse-cls/synapse.db
 
 # Or serve prebuilt Vite UI from dist/ alongside the API:
 npm run build
 python -m synapse_cls --mode api --static-dir ./dist
 
-# Or start FastMCP stdio server for Claude Desktop / Claude Code:
-python -m synapse_cls --mode mcp --db-path ./synapse_memory.db
+# Or start FastMCP stdio server for Claude Desktop / Claude Code (uses same DB):
+python -m synapse_cls --mode mcp --db-path ~/.local/share/synapse-cls/synapse.db
 ```
 
 To connect **Claude Desktop**, open **Hilfe & Diagnose → Setup-Generator** in the Observatory UI or add this entry to `claude_desktop_config.json`:
@@ -143,7 +149,10 @@ To connect **Claude Desktop**, open **Hilfe & Diagnose → Setup-Generator** in 
   "mcpServers": {
     "synapse-cls": {
       "command": "/absolute/path/to/.venv/bin/python",
-      "args": ["-m", "synapse_cls", "--mode", "mcp", "--db-path", "/absolute/path/to/synapse_memory.db"]
+      "args": ["-m", "synapse_cls", "--mode", "mcp", "--db-path", "~/.local/share/synapse-cls/synapse.db"],
+      "env": {
+        "SYNAPSE_DB_PATH": "~/.local/share/synapse-cls/synapse.db"
+      }
     }
   }
 }
@@ -152,11 +161,12 @@ To connect **Claude Desktop**, open **Hilfe & Diagnose → Setup-Generator** in 
 ### 3. Programmatic Python Usage
 
 ```python
-from synapse_cls import SynapseConfig, SynapseEngine, SemanticTriple
+from synapse_cls import SemanticTriple, SynapseConfig, SynapseEngine, resolve_runtime_paths
 from synapse_cls.api.app import create_app
 from synapse_cls.mcp.server import create_mcp_server
 
-engine = SynapseEngine(db_path="synapse_memory.db", config=SynapseConfig())
+paths = resolve_runtime_paths()
+engine = SynapseEngine(db_path=paths.db_path, config=SynapseConfig())
 engine.initialize(hydrate=True)
 
 engine.encode_episode(
@@ -218,6 +228,31 @@ npx --yes tsx --test src/core/settingsValidator.test.ts src/core/windowManager.t
 | `GET` / `POST` | `/preset` | Inspects or switches memory behavior presets (`synapse_cls`, `mem0_add_update`, `graphiti_bitemporal`, `letta_sleep`) |
 | `GET` / `POST` | `/api/hypotheses` / `/api/hypotheses/{id}/review` | Lists or approves/rejects sleep-distilled semantic hypotheses |
 | `GET` | `/api/briefing`, `/api/export/markdown`, `/api/formatted-export` | Exports agent briefings, Markdown knowledge dumps, or TOON/YAML/JSON/Markdown payloads |
+| `POST` | `/api/obsidian/sync` | Atomically writes briefings, overview & concept notes to `<SYNAPSE_VAULT_DIR>/00_Synapse_Memory/` |
+
+### Operations, Backups & Obsidian Network Sync (`synapse-ctl`)
+
+SYNAPSE-CLS separates **app code** (`~/.local/share/synapse-cls-app`), **config/secrets** (`~/.config/synapse-cls/.env`, `0700`/`0600`), and **persistent user data** (`~/.local/share/synapse-cls/{synapse.db,backups,vault}`):
+
+```bash
+# Install into isolated venv + initialize XDG config/data/vault directories
+bash scripts/install.sh
+
+# Pre-update backup + WAL truncate + upgrade (user DB & vault untouched)
+bash scripts/update.sh
+
+# Remove app venv only (config & user data preserved unless --purge-data confirmed)
+bash scripts/uninstall.sh
+
+# Direct CLI commands (synapse-ctl)
+synapse-ctl init
+synapse-ctl backup --keep-last 14
+synapse-ctl sync-obsidian --vault /path/to/obsidian-vault
+synapse-ctl pre-update-check
+synapse-ctl doctor
+```
+
+When binding outside loopback (e.g. `--host 0.0.0.0` or `docker-compose.yml`), `SYNAPSE_API_TOKEN` is mandatory: all routes except minimal `GET /health` (`{"status": "ok"}`) enforce `Authorization: Bearer <token>` via constant-time comparison (`hmac.compare_digest`). For Syncthing multi-device vault sync, copy `.stignore.example` to `.stignore` inside your Obsidian vault root.
 
 ### MCP Tools (`synapse_cls.mcp.server`)
 
@@ -234,10 +269,13 @@ npx --yes tsx --test src/core/settingsValidator.test.ts src/core/windowManager.t
   * `python -m compileall -q synapse_cls/synapse_cls synapse_cls/tests`
   * `ruff check --select E9,F63,F7,F82,F401 synapse_cls`
   * `pytest synapse_cls/tests -v -m "not benchmark"`
+  * Latency verification after changes to `sdr.py`, `semantic_encoder.py`, `quantum_math.py`, or `index.py`:
+    `pytest synapse_cls/tests -v -m benchmark`
 * **Windows Executable Release (`.github/workflows/release-exe.yml`):**
   * Builds `dist/` via Vite, tests `synapse_cls/tests`, and packages `synapse-cls.exe` from `synapse_cls/synapse_cls/__main__.py` with `--add-data "dist;dist"`.
-* **Frontend Checks:**
+* **Frontend Checks & Cross-Stack Contract Sync:**
   * `npm run lint` (`tsc --noEmit`), `npx --yes tsx --test ...`, and `npm run build`.
+  * Keep schema updates in `synapse_cls/synapse_cls/api/app.py` and `models.py` synchronized with `src/engine/apiClient.ts`, `src/engine/synapseEngine.ts`, and `src/utils/cognitiveSeed.ts`.
 
 ---
 

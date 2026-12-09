@@ -27,6 +27,7 @@ function emit(level, message, extra = {}) {
 
 emit('INFO', `SYNAPSE worker (${roleArg}) started on ${os.platform()} (${os.arch()})`, {
   node: process.version,
+  dbPath: process.env.SYNAPSE_DB_PATH || null,
 });
 
 const timer = setInterval(() => {

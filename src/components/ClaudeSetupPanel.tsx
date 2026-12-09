@@ -8,6 +8,7 @@ import {
   buildVenvQuickstartCommands,
   CORE_MCP_TOOLS,
   getClaudePaths,
+  getDefaultDbPath,
   getDefaultRepoPath,
   GITHUB_TOPICS,
   RELEASE_VERSION,
@@ -39,14 +40,15 @@ export function ClaudeSetupPanel({ onNotify }: ClaudeSetupPanelProps) {
     linux: getDefaultRepoPath('linux'),
     windows: getDefaultRepoPath('windows'),
   });
+  const [dbPath, setDbPath] = useState<string>(() => getDefaultDbPath());
   const [includeMcpMode, setIncludeMcpMode] = useState(true);
   const [activeTab, setActiveTab] = useState<SetupTab>('desktop');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const currentRepoPath = repoPathByOs[selectedOs];
   const claudePaths = getClaudePaths(selectedOs);
-  const desktopConfigJson = buildClaudeDesktopConfig(selectedOs, currentRepoPath, includeMcpMode);
-  const claudeCodeCmd = buildClaudeCodeCommand(selectedOs, currentRepoPath, includeMcpMode);
+  const desktopConfigJson = buildClaudeDesktopConfig(selectedOs, currentRepoPath, includeMcpMode, dbPath);
+  const claudeCodeCmd = buildClaudeCodeCommand(selectedOs, currentRepoPath, includeMcpMode, dbPath);
   const venvCommands = buildVenvQuickstartCommands(selectedOs);
   const gitPushCommands = buildGitHubPushCommands();
   const releaseNotes = buildGitHubReleaseNotes(RELEASE_VERSION);
@@ -182,6 +184,21 @@ export function ClaudeSetupPanel({ onNotify }: ClaudeSetupPanelProps) {
                 }`}
               />
             </button>
+          </div>
+
+          {/* Unified SYNAPSE_DB_PATH Input */}
+          <div className="lg:col-span-12 flex flex-col gap-1.5">
+            <label htmlFor="claude-db-path" className="text-[11px] font-medium text-on-surface-variant">
+              Einheitlicher SYNAPSE_DB_PATH (geteilt mit FastAPI-API, synapse-ctl &amp; OS-Worker)
+            </label>
+            <input
+              id="claude-db-path"
+              type="text"
+              value={dbPath}
+              onChange={(e) => setDbPath(e.target.value)}
+              placeholder={getDefaultDbPath()}
+              className="w-full bg-surface border border-outline-variant rounded-[6px] px-3 py-2 font-mono text-[12px] text-on-surface focus:border-primary focus:outline-none"
+            />
           </div>
         </div>
       )}

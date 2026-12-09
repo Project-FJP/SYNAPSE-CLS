@@ -14,9 +14,23 @@ async function requestJson<T>(url: string, init?: RequestInit, timeoutMs = 4500)
     ...init,
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  const text = await res.text();
+  let data: (T & { error?: string }) | null = null;
+  if (text.trim().length > 0) {
+    try {
+      data = JSON.parse(text) as T & { error?: string };
+    } catch {
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      throw new Error(`Ungültige JSON-Antwort von ${url}`);
+    }
+  }
   if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
+    throw new Error(data?.error || `HTTP ${res.status}`);
+  }
+  if (!data || typeof data !== 'object') {
+    throw new Error(`Leere Antwort von ${url}`);
   }
   return data;
 }

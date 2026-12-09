@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import hmac
 import json
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from synapse_cls.core.engine import (
@@ -50,6 +53,7 @@ from synapse_cls.models import (
     TrustBucket,
     UnlearnResult,
 )
+from synapse_cls.ops import sync_obsidian_vault
 
 
 class RememberRequest(BaseModel):
@@ -203,7 +207,36 @@ def _build_quantum_status_payload(engine: SynapseEngine) -> dict[str, Any]:
     }
 
 
-def create_app(engine: SynapseEngine) -> FastAPI:
+def _extract_bearer_token(auth_header: str | None) -> str | None:
+    if not auth_header:
+        return None
+    parts = auth_header.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
+def create_app(
+    engine: SynapseEngine,
+    *,
+    api_token: str | None = None,
+    require_auth: bool = False,
+    vault_dir: Path | str | None = None,
+) -> FastAPI:
+    raw_token = api_token if api_token is not None else os.environ.get("SYNAPSE_API_TOKEN", "")
+    effective_token = raw_token.strip() or None
+    if require_auth and not effective_token:
+        raise ValueError("SYNAPSE_API_TOKEN ist erforderlich, wenn API-Authentifizierung aktiv ist.")
+    auth_enabled = effective_token is not None or require_auth
+
+    env_vault = os.environ.get("SYNAPSE_VAULT_DIR", "").strip()
+    configured_vault: Path | None = (
+        Path(vault_dir).expanduser().resolve()
+        if vault_dir is not None
+        else (Path(env_vault).expanduser().resolve() if env_vault else None)
+    )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if not engine._initialized:
@@ -228,8 +261,32 @@ def create_app(engine: SynapseEngine) -> FastAPI:
         allow_headers=["*"],
     )
 
+    if auth_enabled:
+
+        @app.middleware("http")
+        async def _bearer_auth_middleware(request: Request, call_next: Any) -> Response:
+            if request.method == "OPTIONS" or request.url.path == "/health":
+                return await call_next(request)
+            provided = _extract_bearer_token(request.headers.get("authorization"))
+            if (
+                effective_token is None
+                or provided is None
+                or not hmac.compare_digest(
+                    provided.encode("utf-8"),
+                    effective_token.encode("utf-8"),
+                )
+            ):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            return await call_next(request)
+
     @app.get("/health")
     def health() -> dict[str, Any]:
+        if auth_enabled:
+            return {"status": "ok"}
         return {
             "status": "ok",
             "version": "5.0.0",
@@ -410,21 +467,27 @@ def create_app(engine: SynapseEngine) -> FastAPI:
     @app.post("/unlearn", response_model=UnlearnResult)
     def unlearn(req: UnlearnRequest) -> UnlearnResult:
         try:
-            return engine.unlearn_tag(
+            res = engine.unlearn_tag(
                 agent_id=req.agent_id,
                 tag=req.tag,
                 checkpoint_wal=req.checkpoint_wal,
             )
+            if configured_vault is not None:
+                sync_obsidian_vault(engine, configured_vault)
+            return res
         except GovernanceDeniedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @app.post("/sleep", response_model=ConsolidationResult)
     def sleep(req: SleepRequest) -> ConsolidationResult:
-        return engine.consolidate_and_replay(
+        res = engine.consolidate_and_replay(
             batch_size=req.batch_size,
             consolidation_step=req.consolidation_step,
             cycles=req.cycles,
         )
+        if configured_vault is not None:
+            sync_obsidian_vault(engine, configured_vault)
+        return res
 
     @app.post("/prune", response_model=PruningResult)
     def prune(req: PruneRequest) -> PruningResult:
@@ -671,5 +734,15 @@ def create_app(engine: SynapseEngine) -> FastAPI:
                 fallback.extend(node.canonical_triples)
             return format_memory_output(fallback[:limit], mode=format, purpose=purpose)
         return format_memory_output(triples, mode=format, purpose=purpose)
+
+    @app.post("/api/obsidian/sync")
+    def obsidian_sync() -> dict[str, Any]:
+        if configured_vault is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Kein Obsidian-Vault konfiguriert (SYNAPSE_VAULT_DIR setzen).",
+            )
+        summary = sync_obsidian_vault(engine, configured_vault)
+        return {"status": "ok", **summary}
 
     return app

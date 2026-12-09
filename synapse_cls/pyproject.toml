@@ -45,6 +45,7 @@ all = [
 
 [project.scripts]
 synapse-cls = "synapse_cls.__main__:main"
+synapse-ctl = "synapse_cls.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["synapse_cls*"]

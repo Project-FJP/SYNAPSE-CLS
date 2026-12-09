@@ -20,10 +20,12 @@ test('normalizeRepoPath strips trailing separators and normalizes OS slashes', (
   assert.equal(normalizeRepoPath('linux', ''), '/home/dev/SYNAPSE-CLS-0.01');
 });
 
-test('buildClaudeDesktopConfig emits valid JSON pointing to python -m synapse_cls with --db-path', () => {
+test('buildClaudeDesktopConfig emits valid JSON pointing to python -m synapse_cls with unified SYNAPSE_DB_PATH', () => {
   const winJson = buildClaudeDesktopConfig('windows', 'C:\\dev\\SYNAPSE-CLS-0.01\\', true);
   const parsedWin = JSON.parse(winJson) as {
-    mcpServers: { 'synapse-cls': { command: string; args: string[] } };
+    mcpServers: {
+      'synapse-cls': { command: string; args: string[]; env?: Record<string, string> };
+    };
   };
   assert.equal(parsedWin.mcpServers['synapse-cls'].command, 'C:\\dev\\SYNAPSE-CLS-0.01\\.venv\\Scripts\\python.exe');
   assert.deepEqual(parsedWin.mcpServers['synapse-cls'].args, [
@@ -32,33 +34,39 @@ test('buildClaudeDesktopConfig emits valid JSON pointing to python -m synapse_cl
     '--mode',
     'mcp',
     '--db-path',
-    'C:\\dev\\SYNAPSE-CLS-0.01\\synapse_memory.db',
+    '~/.local/share/synapse-cls/synapse.db',
   ]);
+  assert.equal(parsedWin.mcpServers['synapse-cls'].env?.SYNAPSE_DB_PATH, '~/.local/share/synapse-cls/synapse.db');
 
-  const macNoFlag = buildClaudeDesktopConfig('macos', '/Users/dev/SYNAPSE-CLS-0.01', false);
-  const parsedMac = JSON.parse(macNoFlag) as {
-    mcpServers: { 'synapse-cls': { command: string; args: string[] } };
+  const macCustom = buildClaudeDesktopConfig('macos', '/Users/dev/SYNAPSE-CLS-0.01', false, '/data/custom/synapse.db');
+  const parsedMac = JSON.parse(macCustom) as {
+    mcpServers: { 'synapse-cls': { command: string; args: string[]; env?: Record<string, string> } };
   };
   assert.equal(parsedMac.mcpServers['synapse-cls'].command, '/Users/dev/SYNAPSE-CLS-0.01/.venv/bin/python');
   assert.deepEqual(parsedMac.mcpServers['synapse-cls'].args, [
     '-m',
     'synapse_cls',
     '--db-path',
-    '/Users/dev/SYNAPSE-CLS-0.01/synapse_memory.db',
+    '/data/custom/synapse.db',
   ]);
 });
 
 test('buildClaudeCodeCommand formats -m synapse_cls CLI command and quotes paths containing spaces', () => {
-  const cmd = buildClaudeCodeCommand('macos', '/Users/My Name/SYNAPSE-CLS-0.01', true);
+  const cmd = buildClaudeCodeCommand(
+    'macos',
+    '/Users/My Name/SYNAPSE-CLS-0.01',
+    true,
+    '/Users/My Name/.local/share/synapse-cls/synapse.db'
+  );
   assert.equal(
     cmd,
-    'claude mcp add synapse-cls -s user -- "/Users/My Name/SYNAPSE-CLS-0.01/.venv/bin/python" -m synapse_cls --mode mcp --db-path "/Users/My Name/SYNAPSE-CLS-0.01/synapse_memory.db"'
+    'claude mcp add synapse-cls -s user -- "/Users/My Name/SYNAPSE-CLS-0.01/.venv/bin/python" -m synapse_cls --mode mcp --db-path "/Users/My Name/.local/share/synapse-cls/synapse.db"'
   );
 
-  const cmdNoMode = buildClaudeCodeCommand('linux', '/opt/synapse', false);
+  const cmdDefaultDb = buildClaudeCodeCommand('linux', '/opt/synapse', false);
   assert.equal(
-    cmdNoMode,
-    'claude mcp add synapse-cls -s user -- /opt/synapse/.venv/bin/python -m synapse_cls --db-path /opt/synapse/synapse_memory.db'
+    cmdDefaultDb,
+    'claude mcp add synapse-cls -s user -- /opt/synapse/.venv/bin/python -m synapse_cls --db-path ~/.local/share/synapse-cls/synapse.db'
   );
 });
 

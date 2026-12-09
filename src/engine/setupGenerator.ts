@@ -83,6 +83,21 @@ export function normalizeRepoPath(os: TargetOS, rawPath: string): string {
   return withForwardSlashes || getDefaultRepoPath(os);
 }
 
+export function getDefaultDbPath(): string {
+  return '~/.local/share/synapse-cls/synapse.db';
+}
+
+export function normalizeDbPath(os: TargetOS, rawDbPath?: string): string {
+  const trimmed = (rawDbPath ?? '').trim();
+  if (!trimmed) {
+    return getDefaultDbPath();
+  }
+  if (os === 'windows') {
+    return trimmed.replace(/\//g, '\\').replace(/\\+$/, '') || getDefaultDbPath();
+  }
+  return trimmed.replace(/\\/g, '/').replace(/\/+$/, '') || getDefaultDbPath();
+}
+
 export function getClaudePaths(os: TargetOS): {
   configPath: string;
   logPath: string;
@@ -126,12 +141,13 @@ function quoteIfNeeded(value: string): string {
 export function buildClaudeDesktopConfig(
   os: TargetOS,
   rawRepoPath: string,
-  includeMcpMode: boolean
+  includeMcpMode: boolean,
+  rawDbPath?: string
 ): string {
   const base = normalizeRepoPath(os, rawRepoPath);
   const { pythonBinRel } = getClaudePaths(os);
   const command = joinOsPath(os, base, pythonBinRel);
-  const dbPath = joinOsPath(os, base, 'synapse_memory.db');
+  const dbPath = normalizeDbPath(os, rawDbPath);
   const args = includeMcpMode
     ? ['-m', 'synapse_cls', '--mode', 'mcp', '--db-path', dbPath]
     : ['-m', 'synapse_cls', '--db-path', dbPath];
@@ -142,6 +158,9 @@ export function buildClaudeDesktopConfig(
         'synapse-cls': {
           command,
           args,
+          env: {
+            SYNAPSE_DB_PATH: dbPath,
+          },
         },
       },
     },
@@ -153,12 +172,13 @@ export function buildClaudeDesktopConfig(
 export function buildClaudeCodeCommand(
   os: TargetOS,
   rawRepoPath: string,
-  includeMcpMode: boolean
+  includeMcpMode: boolean,
+  rawDbPath?: string
 ): string {
   const base = normalizeRepoPath(os, rawRepoPath);
   const { pythonBinRel } = getClaudePaths(os);
   const command = quoteIfNeeded(joinOsPath(os, base, pythonBinRel));
-  const dbPath = quoteIfNeeded(joinOsPath(os, base, 'synapse_memory.db'));
+  const dbPath = quoteIfNeeded(normalizeDbPath(os, rawDbPath));
   const tail = includeMcpMode ? ' --mode mcp' : '';
   return `claude mcp add synapse-cls -s user -- ${command} -m synapse_cls${tail} --db-path ${dbPath}`;
 }
@@ -177,7 +197,7 @@ export function buildVenvQuickstartCommands(os: TargetOS): string {
 
 export function buildGitHubPushCommands(): string {
   return [
-    'git add .gitignore requirements.txt LICENSE README.md package.json synapse_cls/ src/ .github/',
+    'git add .gitignore requirements.txt LICENSE README.md package.json synapse_cls/ src/ scripts/ .github/ docker-compose.yml .env.example .stignore.example',
     `git commit -m "release(${RELEASE_VERSION}): modular synapse_cls v5.0 CLI, API/UI alignment & cleanup"`,
     'git push origin main',
   ].join('\n');
